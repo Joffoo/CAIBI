@@ -24,15 +24,15 @@ function toJsonMap(jp: CompiledResult['json_prompt'] | undefined): Record<string
 
 function applyAspectRatioToShort(shortText: string, ratio: string, prevRatio: string): string {
   if (!ratio) return shortText;
-  if (/画幅比例\s*\d+:\d+/.test(shortText)) {
-    return shortText.replace(/画幅比例\s*\d+:\d+/g, `画幅比例 ${ratio}`);
+  if (/画幅比例\s*\d+(?:\.\d+)?:\d+(?:\.\d+)?/.test(shortText)) {
+    return shortText.replace(/画幅比例\s*\d+(?:\.\d+)?:\d+(?:\.\d+)?/g, `画幅比例 ${ratio}`);
   }
-  if (/--ar\s+\d+:\d+/i.test(shortText)) {
-    return shortText.replace(/--ar\s+\d+:\d+/gi, `--ar ${ratio}`);
+  if (/--ar\s+\d+(?:\.\d+)?:\d+(?:\.\d+)?/i.test(shortText)) {
+    return shortText.replace(/--ar\s+\d+(?:\.\d+)?:\d+(?:\.\d+)?/gi, `--ar ${ratio}`);
   }
   if (prevRatio) {
     const esc = prevRatio.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(`(^|[^0-9:])${esc}(?=$|[^0-9:])`, 'g');
+    const re = new RegExp(`(^|[^0-9.:])${esc}(?=$|[^0-9.:])`, 'g');
     if (re.test(shortText)) {
       return shortText.replace(re, `$1${ratio}`);
     }

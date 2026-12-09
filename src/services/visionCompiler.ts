@@ -3,24 +3,19 @@ import { SHORT_CONVERGE_SYSTEM_PROMPT, VISUAL_DIVERGE_SYSTEM_PROMPT } from './pr
 
 /** Build the deterministic physics digest injected into the LLM user message. */
 export function buildPhysicsDigest(p: PhysicsResult): string {
-  return JSON.stringify(
-    {
-      dimensions: `${p.width}x${p.height}`,
-      aspect_ratio: p.aspectRatio,
-      recommended_ar: p.closestStandardRatio,
-      palette_hex: p.palette.map((c) => `${c.hex} (${c.percentage}%)`),
-      luminance_profile: {
-        shadows_pct: p.luminance.shadows,
-        midtones_pct: p.luminance.midtones,
-        highlights_pct: p.luminance.highlights,
-        mean_y: p.luminance.mean,
-        contrast_stddev: p.luminance.stdDev,
-        tag: p.luminance.tag,
-      },
+  return JSON.stringify({
+    aspect_ratio: p.aspectRatio,
+    recommended_ar: p.closestStandardRatio,
+    palette_hex: p.palette.map((c) => `${c.hex} (${c.percentage}%)`),
+    luminance_profile: {
+      shadows_pct: p.luminance.shadows,
+      midtones_pct: p.luminance.midtones,
+      highlights_pct: p.luminance.highlights,
+      mean_y: p.luminance.mean,
+      contrast_stddev: p.luminance.stdDev,
+      tag: p.luminance.tag,
     },
-    null,
-    2,
-  );
+  });
 }
 
 const FIRST_TOKEN_TIMEOUT_MS = 300_000;
@@ -154,7 +149,7 @@ function hasAspectRatio(text: string, ratioText: string, arFlag: string): boolea
   if (!ratioText) return true;
   if (arFlag && text.includes(arFlag)) return true;
   const escaped = ratioText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`(?:^|[^0-9:])${escaped}(?:$|[^0-9:])`).test(text);
+  return new RegExp(`(?:^|[^0-9.:])${escaped}(?:$|[^0-9.:])`).test(text);
 }
 
 function ensureShortPromptAspectRatio(
@@ -476,9 +471,9 @@ export async function callVisionApi(
   if (!s.model.trim()) throw new Error('未配置视觉模型 — 请打开 Settings 填写或拉取视觉模型名');
   const digest = buildPhysicsDigest(physics);
   const divergeUserText =
-    `【前端 Canvas 预提取的确定性物理元数据（你的分析必须锚定这些硬事实）】\n` +
+    `【前端 Canvas 预提取物理元数据】\n` +
     `${digest}\n\n` +
-    `请对随附图像执行发散式视觉解构，严格按系统指令仅输出一个合法 JSON 对象。`;
+    `请对随附图像执行发散式视觉解构，仅输出一个合法 JSON 对象。`;
   const runModel = (
     stage: CompileStage,
     systemPrompt: string,
@@ -500,18 +495,9 @@ export async function callVisionApi(
   const existingShortTemplate = asObj(root.short_template);
   if (!asStr(root.short_prompt) && !asStr(existingShortTemplate.template)) {
     const convergeUserText =
-      `【Agent 1 发散视觉解构结果与推荐画幅】\n` +
-      `${JSON.stringify(
-        {
-          recommended_ar: physics.closestStandardRatio,
-          category: root.category,
-          tags: root.tags,
-          json_prompt: root.json_prompt,
-        },
-        null,
-        2,
-      )}\n\n` +
-      `请执行无损电报式压缩（若原图含任何文字，必须一字不漏保留全部可见文字原文与排版位置），严格按系统指令仅输出一个合法 JSON 对象。`;
+      `【Agent 1 视觉解构 json_prompt】\n` +
+      `${JSON.stringify(asObj(root.json_prompt))}\n\n` +
+      `请按规则压缩为高密度精简提示词，仅输出一个合法 JSON 对象。`;
     const convergeText = await runModel('converge', SHORT_CONVERGE_SYSTEM_PROMPT, null, convergeUserText);
     const convergeObj = extractJsonObject(convergeText);
     root.short_prompt = asStr(convergeObj.short_prompt);
