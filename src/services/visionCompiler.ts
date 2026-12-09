@@ -4,8 +4,6 @@ import { SHORT_CONVERGE_SYSTEM_PROMPT, VISUAL_DIVERGE_SYSTEM_PROMPT } from './pr
 /** Build the deterministic physics digest injected into the LLM user message. */
 export function buildPhysicsDigest(p: PhysicsResult): string {
   return JSON.stringify({
-    aspect_ratio: p.aspectRatio,
-    recommended_ar: p.closestStandardRatio,
     palette_hex: p.palette.map((c) => `${c.hex} (${c.percentage}%)`),
     luminance_profile: {
       shadows_pct: p.luminance.shadows,
@@ -152,13 +150,20 @@ function hasAspectRatio(text: string, ratioText: string, arFlag: string): boolea
   return new RegExp(`(?:^|[^0-9.:])${escaped}(?:$|[^0-9.:])`).test(text);
 }
 
-function ensureShortPromptAspectRatio(
+const ASPECT_TAG_RE = /(?:画幅比例\s*[:：]?\s*|--ar\s+)\d+(?:\.\d+)?:\d+(?:\.\d+)?/i;
+const ASPECT_TAG_GLOBAL_RE = /(?:画幅比例\s*[:：]?\s*|--ar\s+)\d+(?:\.\d+)?:\d+(?:\.\d+)?/gi;
+
+export function ensureShortPromptAspectRatio(
   shortPrompt: string,
   ratioText: string,
-  arFlag: string,
+  arFlag = '',
 ): string {
-  if (!ratioText || hasAspectRatio(shortPrompt, ratioText, arFlag)) return shortPrompt;
+  if (!ratioText) return shortPrompt;
   const tag = `画幅比例 ${ratioText}`;
+  if (ASPECT_TAG_RE.test(shortPrompt)) {
+    return shortPrompt.replace(ASPECT_TAG_GLOBAL_RE, tag);
+  }
+  if (hasAspectRatio(shortPrompt, ratioText, arFlag)) return shortPrompt;
   return shortPrompt ? `${shortPrompt}，${tag}` : tag;
 }
 
@@ -227,7 +232,10 @@ export function normalizeCompiledResult(raw: unknown, physics?: PhysicsResult): 
       : tpl;
   }
   if (!shortPrompt) {
-    shortPrompt = Object.values(json_prompt).filter(Boolean).join('，');
+    shortPrompt = Object.entries(json_prompt)
+      .filter(([k, v]) => k !== 'aspect_ratio' && Boolean(v))
+      .map(([, v]) => v)
+      .join('，');
   }
   shortPrompt = ensureShortPromptAspectRatio(shortPrompt, ratioText, arFlag);
 
@@ -494,9 +502,12 @@ export async function callVisionApi(
   // Skip only when a legacy/mock upstream response already includes short_prompt or short_template.template.
   const existingShortTemplate = asObj(root.short_template);
   if (!asStr(root.short_prompt) && !asStr(existingShortTemplate.template)) {
+    const jpForConverge = Object.fromEntries(
+      Object.entries(asObj(root.json_prompt)).filter(([k]) => k !== 'aspect_ratio'),
+    );
     const convergeUserText =
       `【Agent 1 视觉解构 json_prompt】\n` +
-      `${JSON.stringify(asObj(root.json_prompt))}\n\n` +
+      `${JSON.stringify(jpForConverge)}\n\n` +
       `请按规则压缩为高密度精简提示词，仅输出一个合法 JSON 对象。`;
     const convergeText = await runModel('converge', SHORT_CONVERGE_SYSTEM_PROMPT, null, convergeUserText);
     const convergeObj = extractJsonObject(convergeText);

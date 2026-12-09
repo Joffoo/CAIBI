@@ -28,8 +28,8 @@
    - **明度直方图**：统计 Shadows / Midtones / Highlights 分布、σ 对比度与光调标签。
    - 触发后默认停留在**手动确认态**，不会自动消耗任何 API 额度。
 2. **双 Agent 解耦视觉逆向编译**（OpenAI 兼容协议，流式输出）
-   - **Agent 1**（视觉解构）：结合图像与 Canvas 预提取物理元数据，执行零预设穷举列键与空间坐标级填值，输出纯中文结构化 **JSON 提示词**（7 个核心键 + 按画面复杂度动态追加的细分键，完整抄录可见文字）。
-   - **Agent 2**（无损压缩）：将 Agent 1 的结构化结果无损压缩为电报式**精简提示词**（固定画幅比例，一字不漏保留可见文字原文）。
+   - **Agent 1**（视觉解构）：接收图像与 Canvas 预提取的色板/明度元数据（不含画幅比例），输出 6 个核心键与单源归属动态细分键的纯中文结构化 **JSON 提示词**（含空间坐标级填值、禁写名人姓名的四要素隐式面孔与族裔坐标锚定、禁写 Hex/RGB 的自然语言肤色、单处逐字完整抄录可见文字）；`aspect_ratio` 由程序依据原图尺寸确定性硬写入。
+   - **Agent 2**（电报式压缩）：不再读图，仅接收剥离 `aspect_ratio` 后的 Agent 1 `json_prompt` 进行高密度电报式压缩（前置保留高优人物/族裔锚点与自然肤色、单处完整保留可见文字、一次写清物理与动作关系），输出**精简提示词**；`画幅比例` 由程序确定性硬写入与规范化（HUD 内支持整数与小数比例切换）。
    - 支持分阶段流式进度展示、随时取消、内联编辑提示词，以及复制或下载 **Obsidian Markdown** 笔记（含 YAML frontmatter）。
 3. **可选生图与全局人物资产库**
    - 在设置中填写可选生图模型后，可在待确认态直接提取 **50/50 人物资产图**或**漫转真人资产图**，也可在工作区基于 JSON 提示词或精简提示词生图。
@@ -111,8 +111,8 @@ Hover over any web image and press **Alt + Right-Click** (or **Alt + Q**, with a
    - **Luminance Profile**: Measures Shadows / Midtones / Highlights distribution, contrast σ, and lighting key tag.
    - Always stops at a **manual confirmation state** so no LLM tokens are spent without explicit action.
 2. **2-Agent Decoupled Vision Compilation** (OpenAI-compatible API, SSE streaming)
-   - **Agent 1 (Diverge)**: Anchors on the image and Canvas physics metadata to exhaustively enumerate fine-grained visual keys and spatial coordinates in Chinese JSON (`7` core keys + dynamic sub-keys, including verbatim OCR of all visible text).
-   - **Agent 2 (Converge)**: Compresses Agent 1's output into a lossless telegraphic `short_prompt` with fixed aspect ratio and verbatim text retention.
+   - **Agent 1** (Diverge): Receives the image and Canvas palette/luminance metadata (without aspect ratio) to output Chinese JSON with 6 core keys plus single-source dynamic sub-keys (spatial-coordinate values, 4-part implicit facial coordinate & ethnicity anchoring without celebrity names, natural-language skin tone without Hex/RGB, and verbatim single-source text OCR); `aspect_ratio` is injected deterministically by code.
+   - **Agent 2** (Converge): Receives only Agent 1's `json_prompt` (with `aspect_ratio` stripped) for high-density telegraphic compression (preserving high-priority person/ethnicity anchors, natural skin tone, verbatim text, and single-pass physical/action clarity); `画幅比例` is deterministically hard-written and normalized by code (with integer and decimal ratio switching in the HUD).
    - Supports staged streaming progress, cancellation, inline editing of JSON and short prompts, and **Obsidian Markdown** copy/download with YAML frontmatter.
 3. **Optional Image Generation & Character Asset Library**
    - Configure an optional image generation model in Settings to extract **50/50 character sheets** or **anime-to-real character sheets** directly, or generate images from either prompt block.
