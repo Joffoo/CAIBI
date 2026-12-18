@@ -10,6 +10,10 @@ export function ImageGenPanel({
   onNotify,
   onGenerated,
   referenceDataUrl,
+  referenceImageToken,
+  referenceSrcUrl,
+  referenceAssetId,
+  onResolveReferenceDataUrl,
   referenceSummary,
 }: {
   prompt: string;
@@ -17,9 +21,12 @@ export function ImageGenPanel({
   assetNamePrefix?: string;
   onSaveAsset: (asset: { name: string; dataUrl: string; prompt: string }) => Promise<void>;
   onNotify: (msg: string) => void;
-  /** Called once per successful generation so the caller can persist it to history. */
   onGenerated?: (img: { dataUrl: string; prompt: string; referenceSummary: string }) => Promise<void>;
   referenceDataUrl?: string;
+  referenceImageToken?: string;
+  referenceSrcUrl?: string;
+  referenceAssetId?: string;
+  onResolveReferenceDataUrl?: () => Promise<string | undefined>;
   referenceSummary: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -39,10 +46,43 @@ export function ImageGenPanel({
     setSavedCurrent(false);
     let dataUrl = '';
     try {
-      dataUrl = await generateImageViaBackground({
-        prompt,
-        referenceDataUrl,
-      });
+      const needsDomRef =
+        !referenceDataUrl &&
+        referenceSrcUrl &&
+        onResolveReferenceDataUrl &&
+        (/^blob:/i.test(referenceSrcUrl) ||
+          /\.svg(?:$|[?#])|^data:image\/svg\+xml/i.test(referenceSrcUrl));
+      if (needsDomRef) {
+        const resolvedRef = await onResolveReferenceDataUrl();
+        dataUrl = await generateImageViaBackground({
+          prompt,
+          referenceDataUrl: resolvedRef,
+        });
+      } else {
+        try {
+          dataUrl = await generateImageViaBackground({
+            prompt,
+            referenceDataUrl: referenceAssetId ? undefined : referenceDataUrl,
+            referenceImageToken,
+            referenceSrcUrl,
+            referenceAssetId,
+          });
+        } catch (firstErr) {
+          if (
+            firstErr instanceof Error &&
+            firstErr.message === 'NEEDS_DOM_RASTERIZE' &&
+            onResolveReferenceDataUrl
+          ) {
+            const resolvedRef = await onResolveReferenceDataUrl();
+            dataUrl = await generateImageViaBackground({
+              prompt,
+              referenceDataUrl: resolvedRef,
+            });
+          } else {
+            throw firstErr;
+          }
+        }
+      }
       setResultUrl(dataUrl);
       setOpen(true);
       onNotify('✓ 生图完成');

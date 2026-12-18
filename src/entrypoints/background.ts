@@ -5,10 +5,15 @@ import type {
   HistoryRecord,
   PhysicsResult,
 } from '../utils/types';
-import { arrayBufferToBase64 } from '../utils/base64';
 import { loadSettings } from '../services/settings';
 import { callVisionApi, fetchAvailableModels } from '../services/visionCompiler';
 import { callImageGenApi } from '../services/imageGenerator';
+import { lookupCompileCache, storeCompileCache } from '../services/compileCache';
+import {
+  analyzeImageUrl,
+  fetchImagePayload,
+  resolveImageDataUrl,
+} from '../services/swImagePipeline';
 import {
   dbAddAsset,
   dbAddRecord,
@@ -17,8 +22,13 @@ import {
   dbDeleteAsset,
   dbDeleteGeneratedImage,
   dbDeleteRecord,
+  dbExportAllMarkdown,
+  dbGetAssetDataUrl,
+  dbGetBlobDataUrl,
   dbListAssets,
+  dbListGeneratedPage,
   dbListRecords,
+  dbListRecordsPage,
   dbReorderAssets,
   dbUpdateAsset,
 } from '../services/db';
@@ -58,6 +68,15 @@ export default defineBackground(() => {
   });
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === 'ANALYZE_IMAGE_URL') {
+      analyzeImageUrl(String(msg.url ?? ''))
+        .then((payload) => sendResponse({ ok: true, ...payload }))
+        .catch((e: unknown) =>
+          sendResponse({ ok: false, error: errorMessage(e) }),
+        );
+      return true;
+    }
+
     if (msg?.type === 'FETCH_IMAGE_BASE64') {
       fetchImagePayload(String(msg.url))
         .then((payload) => sendResponse({ ok: true, ...payload }))
@@ -77,11 +96,30 @@ export default defineBackground(() => {
     if (msg?.type === 'IMAGE_GENERATE') {
       (async () => {
         const settings = await loadSettings();
+        let referenceDataUrl: string | undefined;
+        if (typeof msg.referenceAssetId === 'string' && msg.referenceAssetId) {
+          referenceDataUrl = (await dbGetAssetDataUrl(msg.referenceAssetId)) ?? undefined;
+          if (!referenceDataUrl) throw new Error('未找到所选人物资产图像');
+        } else {
+          const hasRef =
+            (typeof msg.referenceDataUrl === 'string' && msg.referenceDataUrl.length > 0) ||
+            (typeof msg.referenceImageToken === 'string' && msg.referenceImageToken.length > 0) ||
+            (typeof msg.referenceSrcUrl === 'string' && msg.referenceSrcUrl.length > 0);
+          referenceDataUrl = hasRef
+            ? await resolveImageDataUrl({
+                dataUrl:
+                  typeof msg.referenceDataUrl === 'string' ? msg.referenceDataUrl : undefined,
+                imageToken:
+                  typeof msg.referenceImageToken === 'string' ? msg.referenceImageToken : undefined,
+                srcUrl:
+                  typeof msg.referenceSrcUrl === 'string' ? msg.referenceSrcUrl : undefined,
+              })
+            : undefined;
+        }
         const dataUrl = await callImageGenApi(
           {
             prompt: String(msg.prompt ?? ''),
-            referenceDataUrl:
-              typeof msg.referenceDataUrl === 'string' ? msg.referenceDataUrl : undefined,
+            referenceDataUrl,
           },
           settings,
         );
@@ -102,6 +140,42 @@ export default defineBackground(() => {
     if (msg?.type === 'DB_LIST') {
       dbListRecords(typeof msg.limit === 'number' ? msg.limit : 300)
         .then((records) => sendResponse({ ok: true, records }))
+        .catch((e: unknown) => sendResponse({ ok: false, error: errorMessage(e) }));
+      return true;
+    }
+
+    if (msg?.type === 'DB_PAGE') {
+      dbListRecordsPage({
+        offset: typeof msg.offset === 'number' ? msg.offset : 0,
+        limit: typeof msg.limit === 'number' ? msg.limit : 25,
+        keyword: typeof msg.keyword === 'string' ? msg.keyword : '',
+        family: typeof msg.family === 'string' ? msg.family : '',
+      })
+        .then((page) => sendResponse({ ok: true, page }))
+        .catch((e: unknown) => sendResponse({ ok: false, error: errorMessage(e) }));
+      return true;
+    }
+
+    if (msg?.type === 'DB_GENERATED_PAGE') {
+      dbListGeneratedPage({
+        offset: typeof msg.offset === 'number' ? msg.offset : 0,
+        limit: typeof msg.limit === 'number' ? msg.limit : 30,
+      })
+        .then((page) => sendResponse({ ok: true, page }))
+        .catch((e: unknown) => sendResponse({ ok: false, error: errorMessage(e) }));
+      return true;
+    }
+
+    if (msg?.type === 'DB_GET_BLOB') {
+      dbGetBlobDataUrl(String(msg.blobId ?? ''))
+        .then((dataUrl) => sendResponse({ ok: true, dataUrl }))
+        .catch((e: unknown) => sendResponse({ ok: false, error: errorMessage(e) }));
+      return true;
+    }
+
+    if (msg?.type === 'DB_EXPORT_ALL') {
+      dbExportAllMarkdown()
+        .then((markdown) => sendResponse({ ok: true, markdown }))
         .catch((e: unknown) => sendResponse({ ok: false, error: errorMessage(e) }));
       return true;
     }
@@ -206,25 +280,56 @@ export default defineBackground(() => {
     });
 
     port.onMessage.addListener(
-      (msg: { type?: string; dataUrl?: string; physics?: PhysicsResult }) => {
+      (msg: {
+        type?: string;
+        dataUrl?: string;
+        imageToken?: string;
+        srcUrl?: string;
+        physics?: PhysicsResult;
+        force?: boolean;
+      }) => {
         if (msg?.type === 'CANCEL') {
           stopKeepalive();
           ctrl?.abort();
           return;
         }
-        if (msg?.type === 'VISION_COMPILE_START' && msg.dataUrl && msg.physics) {
+        if (
+          msg?.type === 'VISION_COMPILE_START' &&
+          (msg.dataUrl || msg.imageToken || msg.srcUrl) &&
+          msg.physics
+        ) {
           ctrl?.abort();
           stopKeepalive();
           const current = new AbortController();
           ctrl = current;
-          // Keep MV3 service worker alive while waiting for slow first-token responses (>30s).
           keepalive = setInterval(() => {
             safePost({ type: 'ping' });
           }, 15_000);
           (async () => {
             const settings = await loadSettings();
+            if (!settings.apiKey.trim()) {
+              throw new Error('未配置 API Key — 请打开 Settings 填写 BYOK 密钥');
+            }
+            if (!settings.model.trim()) {
+              throw new Error('未配置视觉模型 — 请打开 Settings 填写或拉取视觉模型名');
+            }
+            const resolvedDataUrl = await resolveImageDataUrl({
+              dataUrl: msg.dataUrl,
+              imageToken: msg.imageToken,
+              srcUrl: msg.srcUrl,
+            });
+            const model = settings.model.trim();
+            // Content-hash compile cache (Ticket 09): serve identical bytes +
+            // model + prompt-spec instantly without any external LLM request.
+            if (!msg.force) {
+              const cached = await lookupCompileCache(resolvedDataUrl, model);
+              if (cached) {
+                safePost({ type: 'done', data: cached, cached: true });
+                return;
+              }
+            }
             const data = await callVisionApi(
-              String(msg.dataUrl),
+              resolvedDataUrl,
               msg.physics as PhysicsResult,
               settings,
               {
@@ -232,6 +337,7 @@ export default defineBackground(() => {
                 onProgress: (p) => safePost({ type: 'progress', ...p }),
               },
             );
+            await storeCompileCache(resolvedDataUrl, model, data);
             safePost({ type: 'done', data });
           })()
             .catch((e: unknown) => {
@@ -251,80 +357,4 @@ export default defineBackground(() => {
 function errorMessage(e: unknown): string {
   if (e instanceof Error) return e.message;
   return String(e);
-}
-
-const MAX_EDGE = 1024;
-const MAX_IMAGE_BYTES = 30 * 1024 * 1024;
-const FETCH_TIMEOUT_MS = 20_000;
-const ALPHA_MIME_TYPES = new Set(['image/png', 'image/webp', 'image/gif']);
-
-async function fetchImagePayload(
-  url: string,
-): Promise<{ dataUrl: string; width?: number; height?: number }> {
-  if (!/^https?:|^data:|^blob:/i.test(url)) {
-    throw new Error(`不支持的图像 URL: ${url.slice(0, 80)}`);
-  }
-  let res = await fetch(url, {
-    credentials: 'omit',
-    mode: 'cors',
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
-  if (!res.ok && /^https?:/i.test(url)) {
-    try {
-      const retry = await fetch(url, {
-        credentials: 'include',
-        mode: 'cors',
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      });
-      if (retry.ok) res = retry;
-    } catch {
-      /* keep original status error */
-    }
-  }
-  if (!res.ok) throw new Error(`图像抓取失败 HTTP ${res.status}`);
-  const blob = await res.blob();
-  if (blob.size > MAX_IMAGE_BYTES) {
-    throw new Error(`图像体积超过 30MB 上限 (${Math.round(blob.size / (1024 * 1024))}MB)`);
-  }
-
-  let bmp: ImageBitmap | null = null;
-  try {
-    bmp = await createImageBitmap(blob);
-  } catch {
-    bmp = null;
-  }
-
-  // SVG or formats unsupported by createImageBitmap in Service Worker: pass raw Data URL to content script
-  if (!bmp) {
-    const buf = await blob.arrayBuffer();
-    const mime = blob.type || /^data:([^;,]+)/i.exec(url)?.[1] || 'image/svg+xml';
-    return { dataUrl: `data:${mime};base64,${arrayBufferToBase64(buf)}` };
-  }
-
-  try {
-    const origWidth = bmp.width;
-    const origHeight = bmp.height;
-    if (!origWidth || !origHeight) throw new Error('无法读取图像尺寸');
-
-    const scale = Math.min(1, MAX_EDGE / Math.max(origWidth, origHeight));
-    const w = Math.max(1, Math.round(origWidth * scale));
-    const h = Math.max(1, Math.round(origHeight * scale));
-    const canvas = new OffscreenCanvas(w, h);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('OffscreenCanvas 2D 上下文不可用');
-    ctx.drawImage(bmp, 0, 0, w, h);
-
-    const outType = ALPHA_MIME_TYPES.has(blob.type.toLowerCase()) ? 'image/png' : 'image/jpeg';
-    const out = await canvas.convertToBlob(
-      outType === 'image/png' ? { type: 'image/png' } : { type: 'image/jpeg', quality: 0.9 },
-    );
-    const buf = await out.arrayBuffer();
-    return {
-      dataUrl: `data:${outType};base64,${arrayBufferToBase64(buf)}`,
-      width: origWidth,
-      height: origHeight,
-    };
-  } finally {
-    bmp.close();
-  }
 }

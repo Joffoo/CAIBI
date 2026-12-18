@@ -1,5 +1,11 @@
 import type { CompiledResult, ExtensionSettings, PhysicsResult } from '../utils/types';
-import { SHORT_CONVERGE_SYSTEM_PROMPT, VISUAL_DIVERGE_SYSTEM_PROMPT } from './promptSpec';
+import { SINGLE_STEP_VISUAL_SYSTEM_PROMPT } from './promptSpec';
+import {
+  getVisionCapability,
+  setVisionCapability,
+  invalidateVisionCapability,
+  INVALIDATING_STATUS,
+} from './gatewayCapabilities';
 
 /** Build the deterministic physics digest injected into the LLM user message. */
 export function buildPhysicsDigest(p: PhysicsResult): string {
@@ -23,15 +29,24 @@ const PROBE_INITIAL_DELAY_MS = 15_000;
 const PROBE_INTERVAL_MS = 30_000;
 const PROBE_TIMEOUT_MS = 8_000;
 const MAX_IMAGE_BYTES = 30 * 1024 * 1024;
+/** Minimum interval between throttled streaming progress pushes (~100ms budget). */
+const PARTIAL_PUSH_INTERVAL_MS = 100;
 
 export type StreamPhase = 'connecting' | 'thinking' | 'streaming';
-export type CompileStage = 'diverge' | 'converge';
+
+/** Fields already closed (or currently streaming) in the LLM's JSON, extracted incrementally. */
+export interface PartialCompileSnapshot {
+  category?: string;
+  tags?: string[];
+  json_prompt?: Record<string, string>;
+  short_prompt?: string;
+}
 
 export interface CompileProgress {
   phase: StreamPhase;
   chars: number;
   probe?: 'ok' | 'warn';
-  stage?: CompileStage;
+  partial?: PartialCompileSnapshot;
 }
 
 export interface CompileOptions {
@@ -151,7 +166,43 @@ function hasAspectRatio(text: string, ratioText: string, arFlag: string): boolea
 }
 
 const ASPECT_TAG_RE = /(?:画幅比例\s*[:：]?\s*|--ar\s+)\d+(?:\.\d+)?:\d+(?:\.\d+)?/i;
-const ASPECT_TAG_GLOBAL_RE = /(?:画幅比例\s*[:：]?\s*|--ar\s+)\d+(?:\.\d+)?:\d+(?:\.\d+)?/gi;
+/** Junction separators/punctuation that must not sit before the ratio tag. */
+const TRAILING_JUNCTION_RE = /[\s，,、。．.；;：:！!？?…～~·—–]+$/u;
+/** Leading junk punctuation immediately before an existing tag (self-heal view). */
+const JUNCTION_PREFIX_RE = '[\\s，,、。．.；;：:！!？?…～~·—–]*';
+const ASPECT_TAG_JUNCTION_GLOBAL_RE = new RegExp(
+  `${JUNCTION_PREFIX_RE}(?:画幅比例\\s*[:：]?\\s*|--ar\\s+)\\d+(?:\\.\\d+)?:\\d+(?:\\.\\d+)?`,
+  'gi',
+);
+const ASPECT_TAG_ZH_JUNCTION_GLOBAL_RE = new RegExp(
+  `${JUNCTION_PREFIX_RE}画幅比例\\s*[:：]?\\s*\\d+(?:\\.\\d+)?:\\d+(?:\\.\\d+)?`,
+  'gi',
+);
+
+/**
+ * Append the program-written aspect-ratio tag, normalizing the junction first:
+ * a short prompt ending in 。！？… must never yield "。，画幅比例 2:3".
+ */
+export function appendAspectRatioTag(shortPrompt: string, ratioText: string): string {
+  if (!ratioText) return shortPrompt;
+  const tag = `画幅比例 ${ratioText}`;
+  const base = shortPrompt.replace(TRAILING_JUNCTION_RE, '');
+  return base ? `${base}，${tag}` : tag;
+}
+
+/**
+ * Replace an existing 画幅比例 tag with the new ratio, also healing a dirty
+ * junction left by older builds ("层次。，画幅比例 2:3" -> "层次，画幅比例 4:3").
+ * Only touches punctuation immediately adjacent to the tag, never body text.
+ */
+export function replaceAspectRatioTagZh(shortPrompt: string, ratioText: string): string {
+  if (!ratioText) return shortPrompt;
+  const tag = `画幅比例 ${ratioText}`;
+  return shortPrompt.replace(
+    ASPECT_TAG_ZH_JUNCTION_GLOBAL_RE,
+    (m: string, offset: number) => (offset === 0 ? tag : `，${tag}`),
+  );
+}
 
 export function ensureShortPromptAspectRatio(
   shortPrompt: string,
@@ -161,18 +212,29 @@ export function ensureShortPromptAspectRatio(
   if (!ratioText) return shortPrompt;
   const tag = `画幅比例 ${ratioText}`;
   if (ASPECT_TAG_RE.test(shortPrompt)) {
-    return shortPrompt.replace(ASPECT_TAG_GLOBAL_RE, tag);
+    // Junction-aware replace: also heals "。，" left by older builds (and keeps
+    // converting legacy --ar tags to the canonical 画幅比例 tag).
+    return shortPrompt.replace(
+      ASPECT_TAG_JUNCTION_GLOBAL_RE,
+      (m: string, offset: number) => (offset === 0 ? tag : `，${tag}`),
+    );
   }
   if (hasAspectRatio(shortPrompt, ratioText, arFlag)) return shortPrompt;
-  return shortPrompt ? `${shortPrompt}，${tag}` : tag;
+  return shortPrompt ? appendAspectRatioTag(shortPrompt, ratioText) : tag;
+}
+
+export function resolvePromptAspectRatio(
+  physics?: Pick<PhysicsResult, 'aspectRatio' | 'closestStandardRatio'>,
+): string {
+  const standard = physics?.closestStandardRatio?.replace(/^--ar\s+/i, '').trim() ?? '';
+  return standard || physics?.aspectRatio?.trim() || '';
 }
 
 /** Normalize untrusted LLM JSON (and legacy records) into the simplified CompiledResult. */
 export function normalizeCompiledResult(raw: unknown, physics?: PhysicsResult): CompiledResult {
   const root = asObj(raw);
   const arFlag = physics?.closestStandardRatio?.trim() ?? '';
-  const ratioText =
-    physics?.aspectRatio?.trim() || arFlag.replace(/^--ar\s+/i, '').trim() || '';
+  const ratioText = resolvePromptAspectRatio(physics);
 
   // Support legacy 4-tab schema seamlessly when loading older IndexedDB records
   if (!root.json_prompt && (root.taxonomy || root.slot_template || root.compiled_prompts)) {
@@ -209,15 +271,9 @@ export function normalizeCompiledResult(raw: unknown, physics?: PhysicsResult): 
   const jpRaw = asObj(root.json_prompt);
   const json_prompt: CompiledResult['json_prompt'] = {
     aspect_ratio: ratioText || asStr(jpRaw.aspect_ratio),
-    subject: asStr(jpRaw.subject),
-    style_medium: asStr(jpRaw.style_medium),
-    composition_camera: asStr(jpRaw.composition_camera),
-    lighting_atmosphere: asStr(jpRaw.lighting_atmosphere),
-    color_palette: asStr(jpRaw.color_palette),
-    details_texture: asStr(jpRaw.details_texture),
   };
   for (const [k, v] of Object.entries(jpRaw)) {
-    if (!(k in json_prompt) && typeof v === 'string') {
+    if (k !== 'aspect_ratio' && typeof v === 'string') {
       json_prompt[k] = v;
     }
   }
@@ -225,7 +281,7 @@ export function normalizeCompiledResult(raw: unknown, physics?: PhysicsResult): 
   let shortPrompt = asStr(root.short_prompt);
   if (!shortPrompt && root.short_template) {
     const st = asObj(root.short_template);
-    const defaultSubj = asStr(st.default_subject) || json_prompt.subject;
+    const defaultSubj = asStr(st.default_subject) || json_prompt.subject || '';
     const tpl = asStr(st.template);
     shortPrompt = tpl.includes('{{subject}}')
       ? tpl.replace(/\{\{subject\}\}/g, defaultSubj)
@@ -266,10 +322,99 @@ export function extractJsonObject(raw: string): Record<string, unknown> {
   }
 }
 
+/**
+ * Streaming-tolerant partial JSON extraction for incremental field rendering.
+ * Balances the truncated LLM text (force-closes the open string + open containers)
+ * and returns every field closed so far plus the currently-streaming fragment.
+ * Returns null when nothing parseable has arrived yet (caller keeps previous snapshot).
+ */
+export function extractPartialCompileFields(raw: string): PartialCompileSnapshot | null {
+  const start = raw.indexOf('{');
+  if (start === -1) return null;
+  const prefix = raw.slice(start);
+
+  // Walk the JSON prefix, tracking string state and open containers.
+  const stack: Array<'{' | '['> = [];
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < prefix.length; i++) {
+    const ch = prefix[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{' || ch === '[') {
+      stack.push(ch);
+    } else if (ch === '}' || ch === ']') {
+      stack.pop();
+    }
+  }
+  if (escaped) return null; // dangling backslash — wait for the next chunk
+  let base = inString ? `${prefix}"` : prefix;
+  let closers = '';
+  for (let i = stack.length - 1; i >= 0; i--) closers += stack[i] === '{' ? '}' : ']';
+
+  const candidates = [
+    base + closers,
+    // Cut right after a key name / trailing comma: drop the dangling fragment and retry.
+    base.replace(/,\s*"[^"]*"\s*:?\s*$/, '').replace(/,\s*$/, '') + closers,
+  ];
+
+  let parsed: Record<string, unknown> | null = null;
+  for (const candidate of candidates) {
+    try {
+      const obj: unknown = JSON.parse(candidate);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        parsed = obj as Record<string, unknown>;
+        break;
+      }
+    } catch {
+      /* try next candidate */
+    }
+  }
+  if (!parsed) return null;
+
+  const snap: PartialCompileSnapshot = {};
+  if (typeof parsed.category === 'string' && parsed.category) snap.category = parsed.category;
+  if (Array.isArray(parsed.tags)) {
+    const tags = parsed.tags.filter((x): x is string => typeof x === 'string' && x.length > 0);
+    if (tags.length > 0) snap.tags = tags;
+  }
+  if (parsed.json_prompt && typeof parsed.json_prompt === 'object' && !Array.isArray(parsed.json_prompt)) {
+    const jp: Record<string, string> = {};
+    for (const [k, v] of Object.entries(asObj(parsed.json_prompt))) {
+      if (typeof v === 'string' && v) jp[k] = v;
+    }
+    if (Object.keys(jp).length > 0) snap.json_prompt = jp;
+  }
+  if (typeof parsed.short_prompt === 'string' && parsed.short_prompt) {
+    snap.short_prompt = parsed.short_prompt;
+  }
+  return Object.keys(snap).length > 0 ? snap : null;
+}
+
+export interface CompileImageSource {
+  dataUrl?: string;
+  imageToken?: string;
+  srcUrl?: string;
+}
+
+export interface CompilePortOptions {
+  /** Bypass the local content-hash compile cache (强制重新编译). */
+  force?: boolean;
+  /** Called when the result was served from the local compile cache. */
+  onCached?: () => void;
+}
+
 export function compileViaPort(
-  dataUrl: string,
+  source: string | CompileImageSource,
   physics: PhysicsResult,
   onProgress?: (p: CompileProgress) => void,
+  portOpts?: CompilePortOptions,
 ): { promise: Promise<CompiledResult>; cancel: () => void } {
   let cancelled = false;
   let settled = false;
@@ -308,19 +453,24 @@ export function compileViaPort(
         phase?: StreamPhase;
         chars?: number;
         probe?: 'ok' | 'warn';
-        stage?: CompileStage;
+        partial?: PartialCompileSnapshot;
         data?: CompiledResult;
         error?: string;
+        cached?: boolean;
       }) => {
         if (msg?.type === 'progress' && msg.phase) {
-          onProgress?.({
+          const p: CompileProgress = {
             phase: msg.phase,
             chars: msg.chars ?? 0,
             probe: msg.probe,
-            stage: msg.stage,
-          });
+          };
+          if (msg.partial) p.partial = msg.partial;
+          onProgress?.(p);
         } else if (msg?.type === 'done' && msg.data) {
-          finish(() => resolve(msg.data as CompiledResult));
+          finish(() => {
+            if (msg.cached) portOpts?.onCached?.();
+            resolve(msg.data as CompiledResult);
+          });
         } else if (msg?.type === 'error') {
           finish(() => reject(new Error(msg.error || 'Vision 编译失败')));
         }
@@ -334,7 +484,13 @@ export function compileViaPort(
       );
     });
 
-    port.postMessage({ type: 'VISION_COMPILE_START', dataUrl, physics });
+    const payload = typeof source === 'string' ? { dataUrl: source } : source;
+    port.postMessage({
+      type: 'VISION_COMPILE_START',
+      ...payload,
+      physics,
+      force: portOpts?.force === true,
+    });
   });
 
   const cancel = () => {
@@ -430,6 +586,27 @@ export interface FetchedImagePayload {
   height?: number;
 }
 
+export interface AnalyzeImageUrlResponse {
+  needsDomRasterize?: boolean;
+  dataUrl?: string;
+  imageToken?: string;
+  physics?: PhysicsResult;
+  thumbnail?: string;
+}
+
+export async function analyzeImageUrlViaBackground(
+  url: string,
+): Promise<AnalyzeImageUrlResponse> {
+  const res = (await chrome.runtime.sendMessage({
+    type: 'ANALYZE_IMAGE_URL',
+    url,
+  })) as (AnalyzeImageUrlResponse & { ok?: boolean; error?: string }) | undefined;
+  if (!res?.ok) {
+    throw new Error(res?.error ?? '图像分析失败');
+  }
+  return res;
+}
+
 async function readUrlInPageContext(url: string): Promise<FetchedImagePayload> {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`页面上下文抓图失败 HTTP ${res.status}`);
@@ -478,42 +655,14 @@ export async function callVisionApi(
   if (!s.apiKey.trim()) throw new Error('未配置 API Key — 请打开 Settings 填写 BYOK 密钥');
   if (!s.model.trim()) throw new Error('未配置视觉模型 — 请打开 Settings 填写或拉取视觉模型名');
   const digest = buildPhysicsDigest(physics);
-  const divergeUserText =
+  const userText =
     `【前端 Canvas 预提取物理元数据】\n` +
     `${digest}\n\n` +
-    `请对随附图像执行发散式视觉解构，仅输出一个合法 JSON 对象。`;
-  const runModel = (
-    stage: CompileStage,
-    systemPrompt: string,
-    imgUrl: string | null,
-    userText: string,
-  ) =>
-    callOpenAI(systemPrompt, imgUrl, userText, s, {
-      signal: options?.signal,
-      onProgress: options?.onProgress
-        ? (p) => options.onProgress?.({ ...p, stage })
-        : undefined,
-    });
-
-  const divergeText = await runModel('diverge', VISUAL_DIVERGE_SYSTEM_PROMPT, dataUrl, divergeUserText);
-  const root = extractJsonObject(divergeText);
-
-  // Agent 2 (Converge): decouple lossless short_prompt compilation from Agent 1 divergence.
-  // Skip only when a legacy/mock upstream response already includes short_prompt or short_template.template.
-  const existingShortTemplate = asObj(root.short_template);
-  if (!asStr(root.short_prompt) && !asStr(existingShortTemplate.template)) {
-    const jpForConverge = Object.fromEntries(
-      Object.entries(asObj(root.json_prompt)).filter(([k]) => k !== 'aspect_ratio'),
-    );
-    const convergeUserText =
-      `【Agent 1 视觉解构 json_prompt】\n` +
-      `${JSON.stringify(jpForConverge)}\n\n` +
-      `请按规则压缩为高密度精简提示词，仅输出一个合法 JSON 对象。`;
-    const convergeText = await runModel('converge', SHORT_CONVERGE_SYSTEM_PROMPT, null, convergeUserText);
-    const convergeObj = extractJsonObject(convergeText);
-    root.short_prompt = asStr(convergeObj.short_prompt);
-  }
-
+    `请对随附图像执行单步双输出视觉逆向编译，仅输出一个合法 JSON 对象（同时包含 json_prompt 与 short_prompt）。`;
+  // Single-step dual-output: one vision LLM call produces json_prompt + short_prompt together.
+  // Aspect ratio stays deterministic in code (normalizeCompiledResult hard-writes it from physics).
+  const text = await callOpenAI(SINGLE_STEP_VISUAL_SYSTEM_PROMPT, dataUrl, userText, s, options);
+  const root = extractJsonObject(text);
   return normalizeCompiledResult(root, physics);
 }
 
@@ -559,13 +708,138 @@ async function postOpenAI(
   });
 }
 
-async function callOpenAI(
+class HttpStatusError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+    public readonly rawBody = '',
+  ) {
+    super(message);
+  }
+}
+
+/** Shared response-body reader: buffered JSON payload or throttled SSE stream. */
+async function readVisionResponse(
+  res: Response,
+  idle: ReturnType<typeof createIdleController>,
+  options?: CompileOptions,
+): Promise<string> {
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  if (ct.includes('application/json') && !ct.includes('event-stream')) {
+    idle.arm('idle');
+    const j = (await res.json()) as {
+      error?: { message?: string } | string;
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    if (j?.error) {
+      const msg = typeof j.error === 'string' ? j.error : j.error.message || JSON.stringify(j.error);
+      throw new Error(`OpenAI 兼容接口错误: ${msg.slice(0, 300)}`);
+    }
+    const content = j?.choices?.[0]?.message?.content ?? '';
+    options?.onProgress?.({ phase: 'streaming', chars: content.length });
+    return content;
+  }
+
+  let acc = '';
+  let sseError = '';
+  let lastSnapshot: PartialCompileSnapshot | null = null;
+  let lastPushPhase: StreamPhase | null = null;
+  let lastPushAt = 0;
+  const emitProgress = (p: CompileProgress) => {
+    const now = Date.now();
+    // Phase transitions push immediately; same-phase updates throttle to ~100ms
+    // so per-token chunks never fan out into per-token HUD renders.
+    if (p.phase === lastPushPhase && now - lastPushAt < PARTIAL_PUSH_INTERVAL_MS) return;
+    lastPushPhase = p.phase;
+    lastPushAt = now;
+    options?.onProgress?.(p);
+  };
+  const emitStreaming = () => {
+    const snap = extractPartialCompileFields(acc);
+    if (snap) lastSnapshot = snap;
+    const p: CompileProgress = { phase: 'streaming', chars: acc.length };
+    if (lastSnapshot) p.partial = lastSnapshot;
+    emitProgress(p);
+  };
+  await consumeSse(res, idle, (payload) => {
+    try {
+      const chunk = JSON.parse(payload) as {
+        error?: { message?: string } | string;
+        choices?: Array<{
+          delta?: { content?: string; reasoning_content?: string; reasoning?: string };
+          message?: { content?: string };
+        }>;
+      };
+      if (chunk.error) {
+        sseError =
+          typeof chunk.error === 'string'
+            ? chunk.error
+            : chunk.error.message || JSON.stringify(chunk.error);
+      }
+      const delta = chunk.choices?.[0]?.delta;
+      const msgContent = chunk.choices?.[0]?.message?.content;
+      if (
+        (typeof delta?.reasoning_content === 'string' && delta.reasoning_content.length > 0) ||
+        (typeof delta?.reasoning === 'string' && delta.reasoning.length > 0)
+      ) {
+        emitProgress({ phase: 'thinking', chars: acc.length });
+      }
+      if (typeof delta?.content === 'string' && delta.content.length > 0) {
+        acc += delta.content;
+        emitStreaming();
+      } else if (typeof msgContent === 'string' && msgContent.length > 0 && acc.length === 0) {
+        acc += msgContent;
+        emitStreaming();
+      }
+    } catch {
+      /* ignore non-JSON keepalive lines */
+    }
+  });
+  if (!acc && sseError) {
+    throw new Error(`OpenAI 兼容接口错误: ${sseError.slice(0, 300)}`);
+  }
+  return acc;
+}
+
+/** Single request against a known-good base (capability-cache fast path). */
+async function callVisionViaBase(
+  base: string,
+  jsonFormat: boolean,
   systemPrompt: string,
   dataUrl: string | null,
   userText: string,
   s: ExtensionSettings,
   options?: CompileOptions,
 ): Promise<string> {
+  const idle = createIdleController(options?.signal);
+  try {
+    idle.arm('first');
+    options?.onProgress?.({ phase: 'connecting', chars: 0 });
+    const res = await postOpenAI(base, systemPrompt, dataUrl, userText, s, jsonFormat, idle.signal);
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw new HttpStatusError(
+        res.status,
+        `OpenAI 兼容接口错误 ${res.status}: ${body.slice(0, 300)}`,
+        body,
+      );
+    }
+    return await readVisionResponse(res, idle, options);
+  } catch (err) {
+    throw idle.toError(err);
+  } finally {
+    idle.cleanup();
+  }
+}
+
+/** Full blind multi-candidate probe chain (original behavior), recording the winning route. */
+async function probeVisionRoute(
+  systemPrompt: string,
+  dataUrl: string | null,
+  userText: string,
+  s: ExtensionSettings,
+  options?: CompileOptions,
+): Promise<{ text: string; versionedBase: string; jsonFormat: boolean }> {
   const candidates = getVisionBaseUrlCandidates(s.baseUrl);
   const idle = createIdleController(options?.signal);
   let probeDelayTimer: ReturnType<typeof setTimeout> | null = null;
@@ -600,6 +874,7 @@ async function callOpenAI(
     }
   };
   let activeBase = candidates[0];
+  let recordedFormat = true;
   try {
     options?.onProgress?.({ phase: 'connecting', chars: 0 });
     probeDelayTimer = setTimeout(() => {
@@ -613,13 +888,16 @@ async function callOpenAI(
     for (const base of candidates) {
       activeBase = base;
       idle.arm('first');
+      let usedFormat = true;
       let candidateRes = await postOpenAI(base, systemPrompt, dataUrl, userText, s, true, idle.signal);
       if (candidateRes.status === 400 || candidateRes.status === 422) {
         idle.arm('first');
+        usedFormat = false;
         candidateRes = await postOpenAI(base, systemPrompt, dataUrl, userText, s, false, idle.signal);
       }
       if (candidateRes.ok) {
         res = candidateRes;
+        recordedFormat = usedFormat;
         break;
       }
       lastStatus = candidateRes.status;
@@ -633,68 +911,51 @@ async function callOpenAI(
       throw new Error(`OpenAI 兼容接口错误 ${lastStatus}: ${lastBody.slice(0, 300)}`);
     }
 
-    const ct = (res.headers.get('content-type') || '').toLowerCase();
-    if (ct.includes('application/json') && !ct.includes('event-stream')) {
-      stopProbe();
-      idle.arm('idle');
-      const j = (await res.json()) as {
-        error?: { message?: string } | string;
-        choices?: Array<{ message?: { content?: string } }>;
-      };
-      if (j?.error) {
-        const msg = typeof j.error === 'string' ? j.error : j.error.message || JSON.stringify(j.error);
-        throw new Error(`OpenAI 兼容接口错误: ${msg.slice(0, 300)}`);
-      }
-      const content = j?.choices?.[0]?.message?.content ?? '';
-      options?.onProgress?.({ phase: 'streaming', chars: content.length });
-      return content;
-    }
-
-    let acc = '';
-    let sseError = '';
-    await consumeSse(res, idle, (payload) => {
-      stopProbe();
-      try {
-        const chunk = JSON.parse(payload) as {
-          error?: { message?: string } | string;
-          choices?: Array<{
-            delta?: { content?: string; reasoning_content?: string; reasoning?: string };
-            message?: { content?: string };
-          }>;
-        };
-        if (chunk.error) {
-          sseError =
-            typeof chunk.error === 'string'
-              ? chunk.error
-              : chunk.error.message || JSON.stringify(chunk.error);
-        }
-        const delta = chunk.choices?.[0]?.delta;
-        const msgContent = chunk.choices?.[0]?.message?.content;
-        if (
-          (typeof delta?.reasoning_content === 'string' && delta.reasoning_content.length > 0) ||
-          (typeof delta?.reasoning === 'string' && delta.reasoning.length > 0)
-        ) {
-          options?.onProgress?.({ phase: 'thinking', chars: acc.length });
-        }
-        if (typeof delta?.content === 'string' && delta.content.length > 0) {
-          acc += delta.content;
-          options?.onProgress?.({ phase: 'streaming', chars: acc.length });
-        } else if (typeof msgContent === 'string' && msgContent.length > 0 && acc.length === 0) {
-          acc += msgContent;
-          options?.onProgress?.({ phase: 'streaming', chars: acc.length });
-        }
-      } catch {
-        /* ignore non-JSON keepalive lines */
-      }
-    });
-    if (!acc && sseError) {
-      throw new Error(`OpenAI 兼容接口错误: ${sseError.slice(0, 300)}`);
-    }
-    return acc;
+    stopProbe();
+    const text = await readVisionResponse(res, idle, options);
+    return { text, versionedBase: activeBase, jsonFormat: recordedFormat };
   } catch (err) {
     throw idle.toError(err);
   } finally {
     stopProbe();
     idle.cleanup();
   }
+}
+
+async function callOpenAI(
+  systemPrompt: string,
+  dataUrl: string | null,
+  userText: string,
+  s: ExtensionSettings,
+  options?: CompileOptions,
+): Promise<string> {
+  const keyBase = normalizeVisionBaseUrl(s.baseUrl) || 'https://api.openai.com/v1';
+  const model = s.model.trim();
+  const cached = await getVisionCapability(keyBase, model);
+  if (cached) {
+    try {
+      return await callVisionViaBase(
+        cached.versionedBase,
+        cached.jsonFormat,
+        systemPrompt,
+        dataUrl,
+        userText,
+        s,
+        options,
+      );
+    } catch (err) {
+      if (err instanceof HttpStatusError && INVALIDATING_STATUS.has(err.status)) {
+        // Cached route went stale — invalidate and seamlessly re-run the full probe chain.
+        invalidateVisionCapability(keyBase, model);
+      } else {
+        throw err;
+      }
+    }
+  }
+  const probed = await probeVisionRoute(systemPrompt, dataUrl, userText, s, options);
+  setVisionCapability(keyBase, model, {
+    versionedBase: probed.versionedBase,
+    jsonFormat: probed.jsonFormat,
+  });
+  return probed.text;
 }

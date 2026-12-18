@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { CharacterAsset } from '../utils/types';
 import { copyText } from '../utils/clipboard';
 import { inferExtFromDataUrl } from '../utils/base64';
+import { getBlobDataUrl } from '../services/db';
 
 export function CopyButton({
   text,
@@ -87,6 +88,69 @@ export function SectionLabel({ children }: { children: ReactNode }) {
       <span className="text-2xs font-bold tracking-widest text-mute">{children}</span>
       <span className="h-px flex-1 bg-ink" />
     </div>
+  );
+}
+
+export async function resolveAndDownloadImage(
+  dataUrl: string | undefined,
+  blobId: string | undefined,
+  filenameBase: string,
+): Promise<boolean> {
+  const resolved = dataUrl || (blobId ? await getBlobDataUrl(blobId) : null);
+  if (!resolved) return false;
+  const a = document.createElement('a');
+  a.href = resolved;
+  a.download = `${filenameBase}.${inferExtFromDataUrl(resolved)}`;
+  a.click();
+  return true;
+}
+
+export function BlobImage({
+  dataUrl,
+  thumbnail,
+  blobId,
+  preferFull = false,
+  alt,
+  className,
+  draggable,
+  onClick,
+}: {
+  dataUrl?: string;
+  thumbnail?: string;
+  blobId?: string;
+  preferFull?: boolean;
+  alt: string;
+  className?: string;
+  draggable?: boolean;
+  onClick?: () => void;
+}) {
+  const initial = preferFull ? dataUrl || thumbnail || '' : thumbnail || dataUrl || '';
+  const [resolved, setResolved] = useState(initial);
+  useEffect(() => {
+    let alive = true;
+    const direct = preferFull ? dataUrl || thumbnail || '' : thumbnail || dataUrl || '';
+    if (direct && (!preferFull || dataUrl || !blobId)) {
+      setResolved(direct);
+      return;
+    }
+    if (direct) setResolved(direct);
+    if (blobId) {
+      void getBlobDataUrl(blobId).then((url) => {
+        if (alive && url) setResolved(url);
+      });
+    }
+    return () => {
+      alive = false;
+    };
+  }, [dataUrl, thumbnail, blobId, preferFull]);
+  return (
+    <img
+      src={resolved || undefined}
+      alt={alt}
+      className={className}
+      draggable={draggable}
+      onClick={onClick}
+    />
   );
 }
 

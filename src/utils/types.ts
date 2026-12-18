@@ -24,12 +24,6 @@ export interface PhysicsResult {
 
 export interface JsonPromptSpec {
   aspect_ratio: string;
-  subject: string;
-  style_medium: string;
-  composition_camera: string;
-  lighting_atmosphere: string;
-  color_palette: string;
-  details_texture: string;
   [key: string]: string;
 }
 
@@ -50,11 +44,12 @@ export interface CompiledResult {
 
 export type GeneratedImageSource = 'json' | 'short';
 
-/** An image generated from a record's reverse-engineered prompt. */
 export interface GeneratedImage {
   id: string;
   createdAt: number;
   dataUrl: string;
+  blobId?: string;
+  thumbnail?: string;
   prompt: string;
   source: GeneratedImageSource;
   referenceSummary?: string;
@@ -69,8 +64,9 @@ export interface HistoryRecord {
   thumbnail: string;
   physics: PhysicsResult;
   result: CompiledResult | null;
-  /** Images generated from this record's prompts (newest first). Optional for older records. */
   generatedImages?: GeneratedImage[];
+  colorFamily?: string;
+  searchText?: string;
 }
 
 export interface CharacterAsset {
@@ -78,6 +74,8 @@ export interface CharacterAsset {
   createdAt: number;
   name: string;
   dataUrl: string;
+  blobId?: string;
+  thumbnail?: string;
   prompt: string;
   sourceUrl?: string;
   starred?: boolean;
@@ -85,6 +83,14 @@ export interface CharacterAsset {
 }
 
 export type TriggerMode = 'shortcut' | 'badge' | 'both';
+
+export interface OpenHudDetail {
+  srcUrl?: string;
+  targetEl?: HTMLElement;
+  fromAction?: boolean;
+  x?: number;
+  y?: number;
+}
 
 export interface ExtensionSettings {
   baseUrl: string;

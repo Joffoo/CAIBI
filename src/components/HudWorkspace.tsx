@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CharacterAsset,
   CompiledResult,
@@ -6,9 +6,21 @@ import type {
   HistoryRecord,
 } from '../utils/types';
 import { copyText } from '../utils/clipboard';
-import { inferExtFromDataUrl } from '../utils/base64';
 import { exportToObsidianMarkdown } from '../services/db';
-import { ConfirmDeleteButton, CopyButton, ExtractedAssetPreview, PromptBox, SectionLabel } from './ui';
+import {
+  appendAspectRatioTag,
+  replaceAspectRatioTagZh,
+  resolvePromptAspectRatio,
+} from '../services/visionCompiler';
+import {
+  BlobImage,
+  ConfirmDeleteButton,
+  CopyButton,
+  ExtractedAssetPreview,
+  PromptBox,
+  SectionLabel,
+  resolveAndDownloadImage,
+} from './ui';
 import { ImageGenPanel } from './ImageGenPanel';
 
 const PRESET_RATIOS = ['1:1', '4:3', '3:4', '16:9', '9:16'] as const;
@@ -25,7 +37,8 @@ function toJsonMap(jp: CompiledResult['json_prompt'] | undefined): Record<string
 function applyAspectRatioToShort(shortText: string, ratio: string, prevRatio: string): string {
   if (!ratio) return shortText;
   if (/画幅比例\s*\d+(?:\.\d+)?:\d+(?:\.\d+)?/.test(shortText)) {
-    return shortText.replace(/画幅比例\s*\d+(?:\.\d+)?:\d+(?:\.\d+)?/g, `画幅比例 ${ratio}`);
+    // Junction-aware replace also heals a dirty "。，" junction from older builds.
+    return replaceAspectRatioTagZh(shortText, ratio);
   }
   if (/--ar\s+\d+(?:\.\d+)?:\d+(?:\.\d+)?/i.test(shortText)) {
     return shortText.replace(/--ar\s+\d+(?:\.\d+)?:\d+(?:\.\d+)?/gi, `--ar ${ratio}`);
@@ -37,14 +50,18 @@ function applyAspectRatioToShort(shortText: string, ratio: string, prevRatio: st
       return shortText.replace(re, `$1${ratio}`);
     }
   }
-  return shortText ? `${shortText}，画幅比例 ${ratio}` : `画幅比例 ${ratio}`;
+  return appendAspectRatioTag(shortText, ratio);
 }
 
-export function HudWorkspace({
+export const HudWorkspace = memo(function HudWorkspace({
   record,
   onCopied,
   imageGenEnabled,
+  onRecompile,
   sourceDataUrl,
+  sourceImageToken,
+  sourceAvailable,
+  onResolveSourceDataUrl,
   assets,
   onSaveAsset,
   onDeleteAsset,
@@ -59,7 +76,11 @@ export function HudWorkspace({
   record: HistoryRecord;
   onCopied: (msg: string) => void;
   imageGenEnabled: boolean;
+  onRecompile?: () => void;
   sourceDataUrl: string | null;
+  sourceImageToken?: string | null;
+  sourceAvailable?: boolean;
+  onResolveSourceDataUrl?: () => Promise<string | undefined>;
   assets: CharacterAsset[];
   onSaveAsset: (asset: { name: string; dataUrl: string; prompt: string }) => Promise<void>;
   onDeleteAsset: (id: string) => Promise<void>;
@@ -83,7 +104,7 @@ export function HudWorkspace({
   const assetUploadRef = useRef<HTMLInputElement | null>(null);
 
   const originalRatio =
-    record.physics?.aspectRatio?.trim() || result?.json_prompt?.aspect_ratio?.trim() || '';
+    resolvePromptAspectRatio(record.physics) || result?.json_prompt?.aspect_ratio?.trim() || '';
   const [aspectRatio, setAspectRatio] = useState(originalRatio);
   const [editedJsonObj, setEditedJsonObj] = useState<Record<string, string>>(() =>
     toJsonMap(result?.json_prompt),
@@ -93,14 +114,16 @@ export function HudWorkspace({
 
   useEffect(() => {
     setAspectRatio(
-      record.physics?.aspectRatio?.trim() || result?.json_prompt?.aspect_ratio?.trim() || '',
+      resolvePromptAspectRatio(record.physics) || result?.json_prompt?.aspect_ratio?.trim() || '',
     );
     setEditedJsonObj(toJsonMap(result?.json_prompt));
     setEditedShortPrompt(result?.short_prompt ?? '');
     setEditingJson(false);
-  }, [record.id, record.physics?.aspectRatio, result]);
+  }, [record.id, record.physics?.aspectRatio, record.physics?.closestStandardRatio, result]);
 
-  const editedJsonText = JSON.stringify(editedJsonObj, null, 2);
+  // Memoized so switching 垫图模式 / selecting assets / opening panels never
+  // re-runs JSON.stringify — only an actual edit to the JSON object does.
+  const editedJsonText = useMemo(() => JSON.stringify(editedJsonObj, null, 2), [editedJsonObj]);
 
   const updateAspectRatio = (nextRaw: string) => {
     const prev = aspectRatio.trim();
@@ -120,6 +143,9 @@ export function HudWorkspace({
 
   if (!result) return null;
 
+  const hasSource = Boolean(
+    sourceDataUrl || sourceAvailable || sourceImageToken || record.srcUrl,
+  );
   const selectedAsset = assets.find((a) => a.id === selectedAssetId);
   const effectiveRef =
     refMode === 'source'
@@ -131,7 +157,7 @@ export function HudWorkspace({
           : undefined;
 
   const refSummary =
-    refMode === 'source' && sourceDataUrl
+    refMode === 'source' && hasSource
       ? '垫图: 当前原图'
       : refMode === 'asset' && selectedAsset
         ? `垫图: ${selectedAsset.name}`
@@ -157,7 +183,14 @@ export function HudWorkspace({
   const genBaseProps = {
     onSaveAsset,
     onNotify: onCopied,
-    referenceDataUrl: effectiveRef,
+    referenceDataUrl: refMode === 'asset' ? undefined : effectiveRef,
+    referenceAssetId: refMode === 'asset' && selectedAsset ? selectedAsset.id : undefined,
+    referenceImageToken:
+      refMode === 'source' && !sourceDataUrl ? (sourceImageToken ?? undefined) : undefined,
+    referenceSrcUrl:
+      refMode === 'source' && !sourceDataUrl ? (record.srcUrl || undefined) : undefined,
+    onResolveReferenceDataUrl:
+      refMode === 'source' && !sourceDataUrl ? onResolveSourceDataUrl : undefined,
     referenceSummary: refSummary,
   };
   // Capture record.id now: the generation may finish after the user switches records.
@@ -208,7 +241,17 @@ export function HudWorkspace({
             ))}
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-1">
-            {imageGenEnabled && sourceDataUrl && onExtractCharacter && (
+            {onRecompile && (
+              <button
+                type="button"
+                onClick={onRecompile}
+                title="绕过本地缓存，重新发起流式编译"
+                className="border border-ink bg-obsidian px-1.5 py-0.5 text-2xs tracking-wider text-mute hover:border-paper hover:text-paper"
+              >
+                ↻ 强制重新编译
+              </button>
+            )}
+            {imageGenEnabled && hasSource && onExtractCharacter && (
               <button
                 type="button"
                 disabled={Boolean(extractingMode)}
@@ -218,7 +261,7 @@ export function HudWorkspace({
                 {extractingMode === 'standard' ? '提取中…' : '提取人物资产图'}
               </button>
             )}
-            {imageGenEnabled && sourceDataUrl && onExtractAnimeToReal && (
+            {imageGenEnabled && hasSource && onExtractAnimeToReal && (
               <button
                 type="button"
                 disabled={Boolean(extractingMode)}
@@ -274,7 +317,7 @@ export function HudWorkspace({
               >
                 无垫图
               </button>
-              {sourceDataUrl && (
+              {hasSource && (
                 <button
                   type="button"
                   onClick={() => setRefMode('source')}
@@ -363,8 +406,10 @@ export function HudWorkspace({
                         }`}
                         title={`${a.name}\n点击设为垫图`}
                       >
-                        <img
-                          src={a.dataUrl}
+                        <BlobImage
+                          dataUrl={a.dataUrl}
+                          thumbnail={a.thumbnail}
+                          blobId={a.blobId}
                           alt={a.name}
                           className="h-12 w-full object-cover"
                           draggable={false}
@@ -533,17 +578,21 @@ export function HudWorkspace({
                     g.referenceSummary ?? ''
                   }\n${new Date(g.createdAt).toLocaleString()}`}
                 >
-                  <img
-                    src={g.dataUrl}
+                  <BlobImage
+                    dataUrl={g.dataUrl}
+                    thumbnail={g.thumbnail}
+                    blobId={g.blobId}
                     alt="Generated"
                     className="h-20 w-full cursor-pointer bg-panel object-cover"
                     draggable={false}
                     onClick={() => {
-                      const a = document.createElement('a');
-                      a.href = g.dataUrl;
-                      a.download = `vrc-gen-${g.createdAt}.${inferExtFromDataUrl(g.dataUrl)}`;
-                      a.click();
-                      onCopied('✓ 已下载生成图片');
+                      void resolveAndDownloadImage(
+                        g.dataUrl,
+                        g.blobId,
+                        `vrc-gen-${g.createdAt}`,
+                      ).then((ok) => {
+                        onCopied(ok ? '✓ 已下载生成图片' : '✗ 读取图像失败');
+                      });
                     }}
                   />
                   <div className="truncate pt-0.5 text-[9px] text-mute">
@@ -564,4 +613,4 @@ export function HudWorkspace({
       </div>
     </div>
   );
-}
+});

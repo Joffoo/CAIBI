@@ -1,18 +1,24 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, memo, useRef, useState } from 'react';
 import type {
   CharacterAsset,
   ExtensionSettings,
   GeneratedImage,
   GeneratedImageSource,
   HistoryRecord,
+  OpenHudDetail,
 } from '../utils/types';
 import { DEFAULT_SETTINGS } from '../utils/types';
-import { analyzeImageAndThumbnail } from '../utils/imagePhysics';
 import {
+  analyzeImageAndThumbnail,
+  extractPhysicsAndThumbnailFromElement,
+} from '../utils/imagePhysics';
+import {
+  analyzeImageUrlViaBackground,
   compileViaPort,
   fetchImagePayload,
   normalizeCompiledResult,
   type CompileProgress,
+  type PartialCompileSnapshot,
 } from '../services/visionCompiler';
 import {
   ANIME_TO_REAL_CHARACTER_SHEET_PROMPT,
@@ -40,17 +46,26 @@ import { ExtractedAssetPreview } from './ui';
 
 type Status = 'idle' | 'fetching' | 'physics' | 'confirm' | 'compiling' | 'ready' | 'error';
 
-interface OpenDetail {
-  srcUrl?: string;
-  fromAction?: boolean;
-  x?: number;
-  y?: number;
-}
-
 const HUD_WIDTH = 480;
 const HUD_HEIGHT = 640;
 
-export function HudApp() {
+function isDomOnlyImageUrl(url: string): boolean {
+  return /^blob:/i.test(url) || /\.svg(?:$|[?#])|^data:image\/svg\+xml/i.test(url);
+}
+
+function resolveAbsoluteUrl(src: string): string {
+  try {
+    return new URL(src, location.href).toString();
+  } catch {
+    return src;
+  }
+}
+
+export function HudApp({
+  onRegisterOpen,
+}: {
+  onRegisterOpen?: (handler: ((detail: OpenHudDetail) => void) | null) => void;
+} = {}) {
   const [settings, setSettings] = useState<ExtensionSettings>(DEFAULT_SETTINGS);
   const [visible, setVisible] = useState(false);
   const [pos, setPos] = useState({ x: 80, y: 80 });
@@ -63,26 +78,38 @@ export function HudApp() {
   const [progress, setProgress] = useState<CompileProgress>({ phase: 'connecting', chars: 0 });
   const [elapsedSec, setElapsedSec] = useState(0);
   const [assets, setAssets] = useState<CharacterAsset[]>([]);
+  const [assetsLoaded, setAssetsLoaded] = useState(false);
   const [extractingMode, setExtractingMode] = useState<'standard' | 'anime2real' | null>(null);
   const [extractedAsset, setExtractedAsset] = useState<CharacterAsset | null>(null);
   const [extractError, setExtractError] = useState('');
   const [sourceDataUrl, setSourceDataUrl] = useState<string | null>(null);
+  const [sourceImageToken, setSourceImageToken] = useState<string | null>(null);
   const [urlInput, setUrlInput] = useState('');
   const [dragOver, setDragOver] = useState(false);
 
   const dataUrlRef = useRef<string | null>(null);
+  const imageTokenRef = useRef<string | null>(null);
+  const assetsLoadedRef = useRef(false);
+  const assetsPromiseRef = useRef<Promise<CharacterAsset[]> | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimer = useRef<number | null>(null);
   const elapsedTimer = useRef<number | null>(null);
   const cancelCompileRef = useRef<(() => void) | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const jobIdRef = useRef(0);
+  const pendingProgressRef = useRef<CompileProgress | null>(null);
+  const progressRafRef = useRef<number | null>(null);
 
   const stopTimersAndStream = useCallback(() => {
     if (elapsedTimer.current) {
       clearInterval(elapsedTimer.current);
       elapsedTimer.current = null;
     }
+    if (progressRafRef.current !== null) {
+      cancelAnimationFrame(progressRafRef.current);
+      progressRafRef.current = null;
+    }
+    pendingProgressRef.current = null;
     if (cancelCompileRef.current) {
       const fn = cancelCompileRef.current;
       cancelCompileRef.current = null;
@@ -90,9 +117,48 @@ export function HudApp() {
     }
   }, []);
 
+  /**
+   * Coalesce streaming progress pushes into one render per animation frame so
+   * per-token port messages never trigger full <HudApp> re-renders.
+   */
+  const scheduleProgress = useCallback((jobId: number, p: CompileProgress) => {
+    pendingProgressRef.current = p;
+    if (progressRafRef.current !== null) return;
+    const flush = () => {
+      progressRafRef.current = null;
+      if (jobIdRef.current !== jobId) return;
+      const latest = pendingProgressRef.current;
+      pendingProgressRef.current = null;
+      if (latest) setProgress(latest);
+    };
+    // Hidden pages stall rAF; fall back to a direct commit so progress stays live.
+    if (typeof document !== 'undefined' && document.hidden) {
+      flush();
+      return;
+    }
+    progressRafRef.current = requestAnimationFrame(flush);
+  }, []);
+
+  const ensureAssetsLoaded = useCallback(async () => {
+    if (assetsLoadedRef.current) return;
+    if (!assetsPromiseRef.current) {
+      assetsPromiseRef.current = listAssets(100)
+        .then((list) => {
+          assetsLoadedRef.current = true;
+          setAssets(list);
+          setAssetsLoaded(true);
+          return list;
+        })
+        .catch((err) => {
+          assetsPromiseRef.current = null;
+          throw err;
+        });
+    }
+    await assetsPromiseRef.current;
+  }, []);
+
   useEffect(() => {
     loadSettings().then(setSettings);
-    listAssets(100).then(setAssets);
     const unwatch = watchSettings(setSettings);
     return () => {
       unwatch();
@@ -129,10 +195,15 @@ export function HudApp() {
         sourceUrl: record?.srcUrl,
       };
       await addAsset(asset);
-      setAssets((prev) => [asset, ...prev.filter((a) => a.id !== asset.id)]);
+      if (assetsLoadedRef.current) {
+        setAssets((prev) => [asset, ...prev.filter((a) => a.id !== asset.id)]);
+      } else {
+        assetsPromiseRef.current = null;
+        await ensureAssetsLoaded();
+      }
       notify('✓ 已存入全局人物资产库');
     },
-    [notify, record?.srcUrl],
+    [ensureAssetsLoaded, notify, record?.srcUrl],
   );
 
   const handleDeleteAsset = useCallback(
@@ -227,9 +298,11 @@ export function HudApp() {
     [notify],
   );
 
-  const setSourceData = useCallback((url: string | null) => {
+  const setSourceState = useCallback((url: string | null, token: string | null = null) => {
     dataUrlRef.current = url;
+    imageTokenRef.current = token;
     setSourceDataUrl(url);
+    setSourceImageToken(token);
   }, []);
 
   const ensureRasterDataUrl = useCallback(async (srcUrl: string, jobId: number): Promise<string> => {
@@ -247,9 +320,9 @@ export function HudApp() {
       if (jobIdRef.current !== jobId) throw new Error('已取消');
       rasterDataUrl = converted.rasterDataUrl;
     }
-    setSourceData(rasterDataUrl);
+    setSourceState(rasterDataUrl, imageTokenRef.current);
     return rasterDataUrl;
-  }, [setSourceData]);
+  }, [setSourceState]);
 
   const runPhysicsConfirm = useCallback(
     async (
@@ -268,7 +341,7 @@ export function HudApp() {
       );
       if (jobIdRef.current !== jobId) return;
 
-      setSourceData(rasterDataUrl);
+      setSourceState(rasterDataUrl, null);
       const baseRec: HistoryRecord = {
         id: uuid(),
         createdAt: Date.now(),
@@ -280,26 +353,50 @@ export function HudApp() {
         result: null,
       };
       setRecord(baseRec);
-      // Stop at confirmation view: never invoke LLM until user explicitly clicks
       setStatus('confirm');
     },
-    [setSourceData],
+    [setSourceState],
   );
 
   const analyzeUrl = useCallback(
     async (srcUrl: string, jobId: number) => {
       setStatus('fetching');
       try {
-        const fetched = await fetchImagePayload(srcUrl);
+        if (isDomOnlyImageUrl(srcUrl)) {
+          const fetched = await fetchImagePayload(srcUrl);
+          if (jobIdRef.current !== jobId) return;
+          await runPhysicsConfirm(fetched.dataUrl, srcUrl, jobId, fetched.width, fetched.height);
+          return;
+        }
+        const analyzed = await analyzeImageUrlViaBackground(srcUrl);
         if (jobIdRef.current !== jobId) return;
-        await runPhysicsConfirm(fetched.dataUrl, srcUrl, jobId, fetched.width, fetched.height);
+        if (analyzed.needsDomRasterize && analyzed.dataUrl) {
+          await runPhysicsConfirm(analyzed.dataUrl, srcUrl, jobId);
+          return;
+        }
+        if (!analyzed.imageToken || !analyzed.physics || !analyzed.thumbnail) {
+          throw new Error('图像分析结果无效');
+        }
+        setSourceState(null, analyzed.imageToken);
+        const baseRec: HistoryRecord = {
+          id: uuid(),
+          createdAt: Date.now(),
+          srcUrl,
+          pageUrl: location.href,
+          pageTitle: document.title,
+          thumbnail: analyzed.thumbnail,
+          physics: analyzed.physics,
+          result: null,
+        };
+        setRecord(baseRec);
+        setStatus('confirm');
       } catch (e) {
         if (jobIdRef.current !== jobId) return;
         setStatus('error');
         setError(e instanceof Error ? e.message : String(e));
       }
     },
-    [runPhysicsConfirm],
+    [runPhysicsConfirm, setSourceState],
   );
 
   const handleAnalyzeUrlInput = useCallback(() => {
@@ -315,9 +412,9 @@ export function HudApp() {
     setExtractedAsset(null);
     setExtractError('');
     setExtractingMode(null);
-    setSourceData(null);
+    setSourceState(null, null);
     void analyzeUrl(trimmed, jobId);
-  }, [analyzeUrl, notify, setSourceData, stopTimersAndStream, urlInput]);
+  }, [analyzeUrl, notify, setSourceState, stopTimersAndStream, urlInput]);
 
   const analyzeLocalFile = useCallback(
     (file: File) => {
@@ -332,7 +429,7 @@ export function HudApp() {
       setExtractedAsset(null);
       setExtractError('');
       setExtractingMode(null);
-      setSourceData(null);
+      setSourceState(null, null);
       setStatus('physics');
 
       const reader = new FileReader();
@@ -357,7 +454,7 @@ export function HudApp() {
       };
       reader.readAsDataURL(file);
     },
-    [notify, runPhysicsConfirm, setSourceData, stopTimersAndStream],
+    [notify, runPhysicsConfirm, setSourceState, stopTimersAndStream],
   );
 
   const handleLocalFileChange = useCallback(
@@ -371,7 +468,7 @@ export function HudApp() {
   );
 
   const openHud = useCallback(
-    async (d: OpenDetail) => {
+    async (d: OpenHudDetail) => {
       const jobId = ++jobIdRef.current;
       stopTimersAndStream();
       setVisible(true);
@@ -384,11 +481,7 @@ export function HudApp() {
       setExtractedAsset(null);
       setExtractError('');
       setExtractingMode(null);
-      setSourceData(null);
-
-      void listAssets(100).then((list) => {
-        if (jobIdRef.current === jobId) setAssets(list);
-      });
+      setSourceState(null, null);
 
       const srcUrl = d.srcUrl;
       if (!srcUrl) {
@@ -400,12 +493,42 @@ export function HudApp() {
         }
         return;
       }
+
+      if (
+        d.targetEl instanceof HTMLImageElement &&
+        d.targetEl.complete &&
+        d.targetEl.naturalWidth > 0 &&
+        resolveAbsoluteUrl(d.targetEl.currentSrc || d.targetEl.src) === srcUrl
+      ) {
+        try {
+          const { physics, thumbnail } = extractPhysicsAndThumbnailFromElement(d.targetEl, 256);
+          if (jobIdRef.current !== jobId) return;
+          if (/^data:image\/(jpeg|jpg|png|webp|gif);base64,/i.test(srcUrl)) {
+            setSourceState(srcUrl, null);
+          }
+          const baseRec: HistoryRecord = {
+            id: uuid(),
+            createdAt: Date.now(),
+            srcUrl,
+            pageUrl: location.href,
+            pageTitle: document.title,
+            thumbnail,
+            physics,
+            result: null,
+          };
+          setRecord(baseRec);
+          setStatus('confirm');
+          return;
+        } catch {
+        }
+      }
+
       await analyzeUrl(srcUrl, jobId);
     },
-    [analyzeUrl, clampPos, setSourceData, stopTimersAndStream],
+    [analyzeUrl, clampPos, setSourceState, stopTimersAndStream],
   );
 
-  const startCompile = useCallback(async () => {
+  const startCompile = useCallback(async (force = false) => {
     if (!record) return;
     const jobId = ++jobIdRef.current;
     stopTimersAndStream();
@@ -414,30 +537,75 @@ export function HudApp() {
     setElapsedSec(0);
 
     try {
-      let rasterDataUrl = dataUrlRef.current;
-      if (!rasterDataUrl) {
-        if (!record.srcUrl) {
-          setStatus('error');
-          setError('缺少图像来源 URL，无法编译');
-          return;
+      let dataUrl = dataUrlRef.current;
+      const imageToken = imageTokenRef.current;
+      const srcUrl = record.srcUrl;
+      if (!dataUrl) {
+        if (!imageToken && !srcUrl) {
+          if (record.thumbnail) {
+            dataUrl = record.thumbnail;
+          } else {
+            setStatus('error');
+            setError('缺少图像来源 URL，无法编译');
+            return;
+          }
+        } else if (srcUrl && isDomOnlyImageUrl(srcUrl)) {
+          setStatus('fetching');
+          dataUrl = await ensureRasterDataUrl(srcUrl, jobId);
+          if (jobIdRef.current !== jobId) return;
         }
-        setStatus('fetching');
-        rasterDataUrl = await ensureRasterDataUrl(record.srcUrl, jobId);
-        if (jobIdRef.current !== jobId) return;
       }
 
-      setStatus('compiling');
-      const startedAt = Date.now();
-      elapsedTimer.current = window.setInterval(() => {
-        setElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
-      }, 1000);
+      const runCompile = (source: { dataUrl?: string; imageToken?: string; srcUrl?: string }) => {
+        setStatus('compiling');
+        const startedAt = Date.now();
+        if (elapsedTimer.current) clearInterval(elapsedTimer.current);
+        elapsedTimer.current = window.setInterval(() => {
+          setElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+        }, 1000);
+        const { promise, cancel } = compileViaPort(
+          source,
+          record.physics,
+          (p) => {
+            if (jobIdRef.current === jobId) scheduleProgress(jobId, p);
+          },
+          {
+            force,
+            onCached: () => {
+              if (jobIdRef.current === jobId) notify('⚡ 命中本地编译缓存，结果瞬时呈现');
+            },
+          },
+        );
+        cancelCompileRef.current = cancel;
+        return promise;
+      };
 
-      const { promise, cancel } = compileViaPort(rasterDataUrl, record.physics, (p) => {
-        if (jobIdRef.current === jobId) setProgress(p);
-      });
-      cancelCompileRef.current = cancel;
-
-      const result = await promise;
+      let result;
+      try {
+        result = await runCompile(
+          dataUrl
+            ? { dataUrl }
+            : {
+                imageToken: imageToken ?? undefined,
+                srcUrl: srcUrl || undefined,
+              },
+        );
+      } catch (firstErr) {
+        if (
+          firstErr instanceof Error &&
+          firstErr.message === 'NEEDS_DOM_RASTERIZE' &&
+          srcUrl &&
+          jobIdRef.current === jobId
+        ) {
+          stopTimersAndStream();
+          setStatus('fetching');
+          const raster = await ensureRasterDataUrl(srcUrl, jobId);
+          if (jobIdRef.current !== jobId) return;
+          result = await runCompile({ dataUrl: raster });
+        } else {
+          throw firstErr;
+        }
+      }
       if (jobIdRef.current !== jobId) return;
 
       stopTimersAndStream();
@@ -452,7 +620,7 @@ export function HudApp() {
       setStatus('error');
       setError(e instanceof Error ? e.message : String(e));
     }
-  }, [ensureRasterDataUrl, record, stopTimersAndStream]);
+  }, [ensureRasterDataUrl, notify, record, scheduleProgress, stopTimersAndStream]);
 
   const cancelCompile = useCallback(() => {
     jobIdRef.current += 1;
@@ -479,12 +647,38 @@ export function HudApp() {
       setExtractingMode(mode);
       setExtractError('');
       try {
-        const refDataUrl = await ensureRasterDataUrl(record.srcUrl, jobId);
-        if (jobIdRef.current !== jobId) return;
-        const dataUrl = await generateImageViaBackground({
-          prompt,
-          referenceDataUrl: refDataUrl,
-        });
+        let refDataUrl = dataUrlRef.current;
+        if (!refDataUrl && !imageTokenRef.current && !record.srcUrl && record.thumbnail) {
+          refDataUrl = record.thumbnail;
+        }
+        if (!refDataUrl && record.srcUrl && isDomOnlyImageUrl(record.srcUrl)) {
+          refDataUrl = await ensureRasterDataUrl(record.srcUrl, jobId);
+          if (jobIdRef.current !== jobId) return;
+        }
+        let dataUrl: string;
+        try {
+          dataUrl = await generateImageViaBackground({
+            prompt,
+            referenceDataUrl: refDataUrl ?? undefined,
+            referenceImageToken: refDataUrl ? undefined : (imageTokenRef.current ?? undefined),
+            referenceSrcUrl: refDataUrl ? undefined : (record.srcUrl || undefined),
+          });
+        } catch (firstErr) {
+          if (
+            firstErr instanceof Error &&
+            firstErr.message === 'NEEDS_DOM_RASTERIZE' &&
+            record.srcUrl
+          ) {
+            const raster = await ensureRasterDataUrl(record.srcUrl, jobId);
+            if (jobIdRef.current !== jobId) return;
+            dataUrl = await generateImageViaBackground({
+              prompt,
+              referenceDataUrl: raster,
+            });
+          } else {
+            throw firstErr;
+          }
+        }
         if (jobIdRef.current !== jobId) return;
         const asset: CharacterAsset = {
           id: uuid(),
@@ -496,7 +690,12 @@ export function HudApp() {
         };
         await addAsset(asset);
         if (jobIdRef.current !== jobId) return;
-        setAssets((prev) => [asset, ...prev]);
+        if (assetsLoadedRef.current) {
+          setAssets((prev) => [asset, ...prev.filter((a) => a.id !== asset.id)]);
+        } else {
+          assetsPromiseRef.current = null;
+          void ensureAssetsLoaded();
+        }
         setExtractedAsset(asset);
         notify(isAnimeToReal ? '✓ 已生成真人资产图并存入资产库' : '✓ 已提取人物资产图并存入资产库');
       } catch (e) {
@@ -508,17 +707,29 @@ export function HudApp() {
         setExtractingMode(null);
       }
     },
-    [ensureRasterDataUrl, notify, record, settings],
+    [ensureAssetsLoaded, ensureRasterDataUrl, notify, record, settings],
   );
 
   useEffect(() => {
+    if (visible && status === 'ready' && record?.result && isImageGenConfigured(settings) && !assetsLoadedRef.current) {
+      void ensureAssetsLoaded();
+    }
+  }, [visible, status, record?.result, settings, ensureAssetsLoaded]);
+
+  useEffect(() => {
+    if (onRegisterOpen) {
+      onRegisterOpen((detail) => {
+        void openHud(detail);
+      });
+      return () => onRegisterOpen(null);
+    }
     const onOpen = (e: Event) => {
-      const detail = (e as CustomEvent<OpenDetail>).detail ?? {};
+      const detail = (e as CustomEvent<OpenHudDetail>).detail ?? {};
       void openHud(detail);
     };
     window.addEventListener('vrc:open', onOpen);
     return () => window.removeEventListener('vrc:open', onOpen);
-  }, [openHud]);
+  }, [onRegisterOpen, openHud]);
 
   useEffect(() => {
     if (!visible) return;
@@ -547,6 +758,18 @@ export function HudApp() {
     return () => window.removeEventListener('resize', onResize);
   }, [visible, clampPos]);
 
+  /**
+   * Stable identity (memo gate for <HudWorkspace>): only the source URL or the
+   * rasterizer dependency may change it.
+   */
+  const resolveSourceDataUrlForWorkspace = useCallback(
+    () =>
+      record?.srcUrl
+        ? ensureRasterDataUrl(record.srcUrl, jobIdRef.current)
+        : Promise.resolve(undefined),
+    [ensureRasterDataUrl, record?.srcUrl],
+  );
+
   const onHeaderDown = (e: React.PointerEvent) => {
     if (e.button !== 0 || (e.target as HTMLElement | null)?.closest('button')) return;
     dragCleanupRef.current?.();
@@ -569,14 +792,12 @@ export function HudApp() {
 
   const busy = status === 'fetching' || status === 'physics' || status === 'compiling';
   const imageGenEnabled = isImageGenConfigured(settings);
-  const stagePrefix =
-    progress.stage === 'converge' ? '[2/2 精简压缩] ' : progress.stage === 'diverge' ? '[1/2 视觉解构] ' : '';
   const compileLabel =
     progress.phase === 'thinking'
-      ? `${stagePrefix}THINKING · 深度思考中…`
+      ? 'THINKING · 深度思考中…'
       : progress.phase === 'streaming'
-        ? `${stagePrefix}COMPILING · 流式输出中 (${progress.chars} chars)`
-        : `${stagePrefix}CONNECTING · 正在连接 Vision LLM…`;
+        ? `COMPILING · 单步双输出流式中 (${progress.chars} chars)`
+        : 'CONNECTING · 正在连接 Vision LLM…';
   const statusLabel =
     status === 'fetching'
       ? 'FETCHING · CORS 代理抓图…'
@@ -839,6 +1060,9 @@ export function HudApp() {
                     <span className="text-[#F59E0B]"> · 链路探测无响应（可取消重试）</span>
                   )}
                 </div>
+                {progress.phase === 'streaming' && progress.partial && (
+                  <StreamingPreview partial={progress.partial} />
+                )}
                 <button
                   type="button"
                   onClick={cancelCompile}
@@ -900,7 +1124,13 @@ export function HudApp() {
             record={record}
             onCopied={notify}
             imageGenEnabled={imageGenEnabled}
+            onRecompile={() => void startCompile(true)}
             sourceDataUrl={sourceDataUrl}
+            sourceImageToken={sourceImageToken}
+            sourceAvailable={Boolean(sourceDataUrl || sourceImageToken || record.srcUrl)}
+            onResolveSourceDataUrl={
+              record.srcUrl ? resolveSourceDataUrlForWorkspace : undefined
+            }
             assets={assets}
             onSaveAsset={handleSaveAsset}
             onDeleteAsset={handleDeleteAsset}
@@ -917,6 +1147,8 @@ export function HudApp() {
         {historyOpen && (
           <HistoryDrawer
             assets={assets}
+            assetsLoaded={assetsLoaded}
+            onEnsureAssets={ensureAssetsLoaded}
             busy={status === 'compiling' || extractingMode !== null}
             onSaveAsset={handleSaveAsset}
             onDeleteAsset={handleDeleteAsset}
@@ -927,7 +1159,7 @@ export function HudApp() {
               if (record?.id === deletedId) {
                 setRecord(null);
                 setStatus('idle');
-                setSourceData(null);
+                setSourceState(null, null);
                 setExtractedAsset(null);
                 setExtractError('');
               }
@@ -935,7 +1167,7 @@ export function HudApp() {
             onCleared={() => {
               setRecord(null);
               setStatus('idle');
-              setSourceData(null);
+              setSourceState(null, null);
               setExtractedAsset(null);
               setExtractError('');
             }}
@@ -948,7 +1180,7 @@ export function HudApp() {
               );
             }}
             onSelect={(r) => {
-              const jobId = ++jobIdRef.current;
+              jobIdRef.current += 1;
               stopTimersAndStream();
               const normalizedRecord: HistoryRecord = r.result
                 ? { ...r, result: normalizeCompiledResult(r.result, r.physics) }
@@ -959,29 +1191,8 @@ export function HudApp() {
               setExtractedAsset(null);
               setExtractError('');
               setExtractingMode(null);
-              setSourceData(r.thumbnail || null);
+              setSourceState(r.srcUrl ? null : (r.thumbnail || null), null);
               setHistoryOpen(false);
-              if (r.srcUrl) {
-                fetchImagePayload(r.srcUrl)
-                  .then(async (fetched) => {
-                    if (jobIdRef.current !== jobId) return;
-                    if (/^data:image\/(jpeg|jpg|png|webp|gif);base64,/i.test(fetched.dataUrl)) {
-                      setSourceData(fetched.dataUrl);
-                      return;
-                    }
-                    const analyzed = await analyzeImageAndThumbnail(
-                      fetched.dataUrl,
-                      fetched.width,
-                      fetched.height,
-                      256,
-                    );
-                    if (jobIdRef.current !== jobId) return;
-                    setSourceData(analyzed.rasterDataUrl);
-                  })
-                  .catch(() => {
-                    /* fallback to r.thumbnail already set */
-                  });
-              }
             }}
             onClose={() => setHistoryOpen(false)}
             onNotify={notify}
@@ -1006,3 +1217,65 @@ export function HudApp() {
     </div>
   );
 }
+
+const STREAM_FIELD_LABELS: Record<string, string> = {
+  subject: '主体',
+  style_medium: '风格媒介',
+  composition_camera: '构图镜头',
+  lighting_atmosphere: '光效氛围',
+  color_palette: '色彩',
+  details_texture: '细节材质',
+};
+
+/**
+ * Progressive streaming preview: renders JSON fields as they close and the
+ * short_prompt fragment as it grows. Memoized so only the ~100ms-throttled
+ * snapshot pushes (never per-token chunks) reach the DOM.
+ */
+const StreamingPreview = memo(function StreamingPreview({
+  partial,
+}: {
+  partial: PartialCompileSnapshot;
+}) {
+  const jp = partial.json_prompt ?? {};
+  const jpKeys = Object.keys(jp);
+  const tags = partial.tags ?? [];
+  if (!partial.category && tags.length === 0 && jpKeys.length === 0 && !partial.short_prompt) {
+    return null;
+  }
+  return (
+    <div className="vrc-scroll max-h-44 w-full space-y-1 overflow-y-auto border border-ink bg-panel p-2 text-left">
+      <div className="text-2xs font-bold tracking-widest text-[#10B981]">
+        STREAM · 字段渐进解锁
+      </div>
+      {partial.category && (
+        <div className="text-2xs text-paper">
+          <span className="text-mute">category：</span>
+          {partial.category}
+        </div>
+      )}
+      {tags.length > 0 && (
+        <div className="flex flex-wrap gap-1">
+          {tags.map((t, i) => (
+            <span key={`${t}-${i}`} className="border border-ink px-1 text-2xs text-mute">
+              {t}
+            </span>
+          ))}
+        </div>
+      )}
+      {jpKeys.map((k) => (
+        <div key={k} className="text-2xs leading-relaxed text-mute">
+          <span className="text-paper">{STREAM_FIELD_LABELS[k] ?? k}：</span>
+          {jp[k]}
+        </div>
+      ))}
+      {partial.short_prompt && (
+        <div className="border-t border-ink pt-1 text-2xs leading-relaxed text-paper">
+          <span className="text-mute">short_prompt：</span>
+          {partial.short_prompt}
+          <span className="text-[#10B981]">▌</span>
+        </div>
+      )}
+    </div>
+  );
+});

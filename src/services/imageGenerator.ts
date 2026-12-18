@@ -1,6 +1,13 @@
 import type { ExtensionSettings } from '../utils/types';
-import { arrayBufferToBase64 } from '../utils/base64';
+import { blobToBase64 } from '../utils/base64';
 import { splitDataUrl } from './visionCompiler';
+import {
+  getImageGenCapability,
+  setImageGenCapability,
+  invalidateImageGenCapability,
+  INVALIDATING_STATUS,
+  type ImageGenRoute,
+} from './gatewayCapabilities';
 
 const IMAGE_GEN_TIMEOUT_MS = 120_000;
 
@@ -13,6 +20,9 @@ export const ANIME_TO_REAL_CHARACTER_SHEET_PROMPT =
 export interface ImageGenParams {
   prompt: string;
   referenceDataUrl?: string;
+  referenceImageToken?: string;
+  referenceSrcUrl?: string;
+  referenceAssetId?: string;
 }
 
 export function isImageGenConfigured(s: ExtensionSettings): boolean {
@@ -75,6 +85,9 @@ export async function generateImageViaBackground(params: ImageGenParams): Promis
     type: 'IMAGE_GENERATE',
     prompt: params.prompt,
     referenceDataUrl: params.referenceDataUrl,
+    referenceImageToken: params.referenceImageToken,
+    referenceSrcUrl: params.referenceSrcUrl,
+    referenceAssetId: params.referenceAssetId,
   })) as { ok?: boolean; dataUrl?: string; error?: string } | undefined;
   if (!res?.ok || !res.dataUrl) {
     throw new Error(res?.error ?? '生图失败');
@@ -96,9 +109,9 @@ async function fetchAsDataUrl(url: string): Promise<string> {
   const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
   if (!res.ok) throw new Error(`下载生成图失败 HTTP ${res.status}`);
   const blob = await res.blob();
-  const buf = await blob.arrayBuffer();
+  const b64 = await blobToBase64(blob);
   const mime = blob.type || 'image/png';
-  return `data:${mime};base64,${arrayBufferToBase64(buf)}`;
+  return `data:${mime};base64,${b64}`;
 }
 
 function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
@@ -281,6 +294,135 @@ async function parseOpenAiChatSseBody(text: string): Promise<string> {
   throw new Error('生图响应中未包含图像数据');
 }
 
+const IMAGE_SCAN_TAIL_CHARS = 4096;
+const DATA_URL_RE = /data:image\/[a-zA-Z0-9+.-]+;base64,[A-Za-z0-9+/=]+/;
+const MD_IMAGE_RE = /!\[[^\]]*\]\((https?:\/\/[^)\s]+|data:image\/[^)\s]+)\)/i;
+const FILE_URL_RE = /https?:\/\/[^\s"'<>)]+\.(?:png|jpe?g|webp|gif)(?:\?[^\s"'<>)]*)?/i;
+
+/**
+ * Bounded tail-window scan used during streaming. Only returns matches that are
+ * confirmed terminated *inside* the window (a match ending at the buffer edge
+ * may still be growing, e.g. a base64 data URL spanning chunks), so partial
+ * URLs are never mistaken for complete ones.
+ */
+function extractCompleteImageFromWindow(window: string): string | null {
+  for (const re of [DATA_URL_RE, MD_IMAGE_RE, FILE_URL_RE]) {
+    const m = re.exec(window);
+    if (!m) continue;
+    if (m.index + m[0].length < window.length) return m[1] ?? m[0];
+  }
+  return null;
+}
+
+/** Streaming SSE image parser: line-by-line via ReadableStream, no whole-body buffering. */
+async function parseOpenAiChatSseStream(res: Response): Promise<string> {
+  const reader = res.body?.getReader();
+  if (!reader) {
+    // No streamable body — fall back to the legacy buffered parser.
+    return parseOpenAiChatSseBody(await res.text());
+  }
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let accText = '';
+  const images: unknown[] = [];
+  let sseError: string | null = null;
+
+  const processPayload = (payload: string) => {
+    try {
+      const chunk = JSON.parse(payload) as {
+        error?: { message?: string } | string;
+        choices?: Array<{
+          delta?: { content?: unknown; images?: unknown[] };
+          message?: { content?: unknown; images?: unknown[] };
+        }>;
+      };
+      if (chunk.error) {
+        sseError =
+          typeof chunk.error === 'string'
+            ? chunk.error
+            : chunk.error.message || JSON.stringify(chunk.error);
+      }
+      const choice = chunk.choices?.[0];
+      if (Array.isArray(choice?.delta?.images)) images.push(...choice.delta.images);
+      if (Array.isArray(choice?.message?.images)) images.push(...choice.message.images);
+      for (const partSource of [choice?.delta?.content, choice?.message?.content]) {
+        if (typeof partSource === 'string') {
+          accText += partSource;
+        } else if (Array.isArray(partSource)) {
+          images.push(...partSource);
+          for (const item of partSource) {
+            if (item && typeof item === 'object' && typeof (item as { text?: unknown }).text === 'string') {
+              accText += (item as { text: string }).text;
+            }
+          }
+        }
+      }
+    } catch {
+      /* ignore non-JSON keepalive lines */
+    }
+  };
+
+  /** Resolve queued structured image items in order (first resolvable wins). */
+  const resolveQueuedImage = async (): Promise<string | null> => {
+    while (images.length > 0) {
+      const resolved = await extractImageFromChatItem(images.shift() as unknown);
+      if (resolved) return resolved;
+    }
+    return null;
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = buffer.indexOf('\n')) !== -1) {
+        const rawLine = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        const line = rawLine.replace(/\r$/, '');
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        processPayload(payload);
+        // Extract as early as possible: structured image fields first (keeps the
+        // original images-over-text priority), then a bounded confirmed-complete
+        // tail scan of the accumulated text.
+        const earlyImage = await resolveQueuedImage();
+        if (earlyImage) return earlyImage;
+        if (images.length === 0 && accText) {
+          const found = extractCompleteImageFromWindow(accText.slice(-IMAGE_SCAN_TAIL_CHARS));
+          if (found) return fetchAsDataUrl(found);
+        }
+      }
+    }
+    const tailLine = buffer.replace(/\r$/, '');
+    if (tailLine.startsWith('data:')) {
+      const payload = tailLine.slice(5).trim();
+      if (payload && payload !== '[DONE]') processPayload(payload);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+
+  const queued = await resolveQueuedImage();
+  if (queued) return queued;
+  if (accText) {
+    const found = extractImageFromText(accText);
+    if (found) return fetchAsDataUrl(found);
+    const trimmed = accText.trim();
+    if (trimmed) {
+      throw new Error(`模型未返回图像（仅返回文本：${trimmed.slice(0, 140)}）`);
+    }
+  }
+  // Assigned inside the processPayload closure; widen explicitly for the final check.
+  const finalSseError = sseError as string | null;
+  if (finalSseError) {
+    throw new Error(`生图接口错误: ${finalSseError.slice(0, 300)}`);
+  }
+  throw new Error('生图响应中未包含图像数据');
+}
+
 async function parseOpenAiChatImageResponse(res: Response): Promise<string> {
   if (!res.ok) {
     const body = await res.text().catch(() => '');
@@ -288,7 +430,7 @@ async function parseOpenAiChatImageResponse(res: Response): Promise<string> {
   }
   const ct = (res.headers.get('content-type') || '').toLowerCase();
   if (ct.includes('text/event-stream')) {
-    return parseOpenAiChatSseBody(await res.text());
+    return parseOpenAiChatSseStream(res);
   }
 
   const rawText = await res.text();
@@ -348,49 +490,115 @@ async function parseOpenAiChatImageResponse(res: Response): Promise<string> {
   throw new Error('生图响应中未包含图像数据');
 }
 
-async function callOpenAiChatImageGen(
-  params: ImageGenParams,
-  cfg: { baseUrl: string; apiKey: string; model: string },
-  authHeaders: Record<string, string>,
-): Promise<string> {
-  const headers = { 'Content-Type': 'application/json', ...authHeaders };
-  const content: unknown = params.referenceDataUrl
+function buildChatImageContent(params: ImageGenParams): unknown {
+  return params.referenceDataUrl
     ? [
         { type: 'text', text: params.prompt },
         { type: 'image_url', image_url: { url: params.referenceDataUrl } },
       ]
     : params.prompt;
+}
 
-  const postChat = (modalities?: string[]) =>
-    fetchWithTimeout(`${cfg.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        model: cfg.model,
-        ...(modalities ? { modalities } : {}),
-        messages: [{ role: 'user', content }],
-      }),
-    });
+function postChatImageGen(
+  cfg: { baseUrl: string; apiKey: string; model: string },
+  authHeaders: Record<string, string>,
+  content: unknown,
+  modalities?: string[],
+): Promise<Response> {
+  return fetchWithTimeout(`${cfg.baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders },
+    body: JSON.stringify({
+      model: cfg.model,
+      ...(modalities ? { modalities } : {}),
+      messages: [{ role: 'user', content }],
+    }),
+  });
+}
 
-  let res = await postChat(['image', 'text']);
+async function callOpenAiChatImageGen(
+  params: ImageGenParams,
+  cfg: { baseUrl: string; apiKey: string; model: string },
+  authHeaders: Record<string, string>,
+): Promise<{ dataUrl: string; modalities?: string[] }> {
+  const content = buildChatImageContent(params);
+  let modalities: string[] | undefined = ['image', 'text'];
+  let res = await postChatImageGen(cfg, authHeaders, content, modalities);
   if (res.status === 404) {
     const bodyText = await res.clone().text().catch(() => '');
     if (/output modalities/i.test(bodyText)) {
-      res = await postChat(['image']);
+      modalities = ['image'];
+      res = await postChatImageGen(cfg, authHeaders, content, modalities);
     }
   }
   if (res.status === 400 || res.status === 422) {
-    res = await postChat(undefined);
+    modalities = undefined;
+    res = await postChatImageGen(cfg, authHeaders, content, undefined);
   }
+  const dataUrl = await parseOpenAiChatImageResponse(res);
+  return { dataUrl, modalities };
+}
+
+interface ImageGenProbeSuccess {
+  dataUrl: string;
+  versionedBase: string;
+  route: ImageGenRoute;
+}
+
+/** Execute one already-verified route directly (capability-cache fast path). */
+async function runCachedImageGenRoute(
+  versionedBase: string,
+  route: ImageGenRoute,
+  params: ImageGenParams,
+  cfg: { baseUrl: string; apiKey: string; model: string },
+  authHeaders: Record<string, string>,
+): Promise<string> {
+  if (route.kind === 'images-edits' || route.kind === 'images-edits-no-format') {
+    if (!params.referenceDataUrl) throw new Error('缓存路由需要参考图但本次未提供');
+    const { blob, ext } = dataUrlToBlob(params.referenceDataUrl);
+    const form = new FormData();
+    form.append('model', cfg.model);
+    form.append('prompt', params.prompt);
+    form.append('n', '1');
+    if (route.kind === 'images-edits') form.append('response_format', 'b64_json');
+    form.append('image', blob, `reference.${ext}`);
+    const res = await fetchWithTimeout(`${versionedBase}/images/edits`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: form,
+    });
+    return parseOpenAiImageResponse(res);
+  }
+  if (route.kind === 'images-generations' || route.kind === 'images-generations-no-format') {
+    const withFormat = route.kind === 'images-generations';
+    const res = await fetchWithTimeout(`${versionedBase}/images/generations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({
+        model: cfg.model,
+        prompt: params.prompt,
+        n: 1,
+        ...(withFormat ? { response_format: 'b64_json' } : {}),
+      }),
+    });
+    return parseOpenAiImageResponse(res);
+  }
+  // chat route: single request straight to the verified modalities shape
+  const res = await postChatImageGen(
+    { ...cfg, baseUrl: versionedBase },
+    authHeaders,
+    buildChatImageContent(params),
+    route.modalities,
+  );
   return parseOpenAiChatImageResponse(res);
 }
 
-async function callOpenAiImageGen(
+/** Original full multi-endpoint fallback probe chain, recording the winning route. */
+async function runFullImageGenProbe(
   params: ImageGenParams,
   cfg: { baseUrl: string; apiKey: string; model: string },
-): Promise<string> {
-  const authHeaders: Record<string, string> = {};
-  if (cfg.apiKey) authHeaders.Authorization = `Bearer ${cfg.apiKey}`;
+  authHeaders: Record<string, string>,
+): Promise<ImageGenProbeSuccess> {
   const baseCandidates = getVersionedBaseUrlCandidates(cfg.baseUrl);
   const attempts: AttemptRecord[] = [];
   let chatFallbackErr: Error | null = null;
@@ -400,40 +608,47 @@ async function callOpenAiImageGen(
 
     if (params.referenceDataUrl) {
       const { blob, ext } = dataUrlToBlob(params.referenceDataUrl);
-      const form = new FormData();
-      form.append('model', cfg.model);
-      form.append('prompt', params.prompt);
-      form.append('n', '1');
-      form.append('response_format', 'b64_json');
-      form.append('image', blob, `reference.${ext}`);
-
-      const editsUrl = `${baseUrl}/images/edits`;
-      let editRes = await fetchWithTimeout(editsUrl, {
-        method: 'POST',
-        headers: authHeaders,
-        body: form,
-      });
-      if (editRes.ok) {
-        return parseOpenAiImageResponse(editRes);
-      }
-      if (editRes.status === 400) {
-        const formNoFmt = new FormData();
-        formNoFmt.append('model', cfg.model);
-        formNoFmt.append('prompt', params.prompt);
-        formNoFmt.append('n', '1');
-        formNoFmt.append('image', blob, `reference.${ext}`);
-        editRes = await fetchWithTimeout(editsUrl, {
+      const postEdits = (withFormat: boolean) => {
+        const form = new FormData();
+        form.append('model', cfg.model);
+        form.append('prompt', params.prompt);
+        form.append('n', '1');
+        if (withFormat) form.append('response_format', 'b64_json');
+        form.append('image', blob, `reference.${ext}`);
+        return fetchWithTimeout(`${baseUrl}/images/edits`, {
           method: 'POST',
           headers: authHeaders,
-          body: formNoFmt,
+          body: form,
         });
-        if (editRes.ok) return parseOpenAiImageResponse(editRes);
+      };
+
+      let editRes = await postEdits(true);
+      if (editRes.ok) {
+        return {
+          dataUrl: await parseOpenAiImageResponse(editRes),
+          versionedBase: baseUrl,
+          route: { kind: 'images-edits' },
+        };
+      }
+      if (editRes.status === 400) {
+        editRes = await postEdits(false);
+        if (editRes.ok) {
+          return {
+            dataUrl: await parseOpenAiImageResponse(editRes),
+            versionedBase: baseUrl,
+            route: { kind: 'images-edits-no-format' },
+          };
+        }
       }
       if (!isRouteMissingStatus(editRes.status)) {
-        return parseOpenAiImageResponse(editRes);
+        return {
+          dataUrl: await parseOpenAiImageResponse(editRes),
+          versionedBase: baseUrl,
+          route: { kind: 'images-edits' },
+        };
       }
       attempts.push({
-        endpoint: editsUrl,
+        endpoint: `${baseUrl}/images/edits`,
         status: editRes.status,
         body: await editRes.text().catch(() => ''),
       });
@@ -441,7 +656,12 @@ async function callOpenAiImageGen(
       // Provider does not implement /images/edits: try /chat/completions first so referenceDataUrl is preserved
       // (required by OpenRouter and chat-based image models like gemini-2.5-flash-image / gpt-4o-image).
       try {
-        return await callOpenAiChatImageGen(params, candidateCfg, authHeaders);
+        const chat = await callOpenAiChatImageGen(params, candidateCfg, authHeaders);
+        return {
+          dataUrl: chat.dataUrl,
+          versionedBase: baseUrl,
+          route: { kind: 'chat', modalities: chat.modalities },
+        };
       } catch (err) {
         if (err instanceof HttpStatusError) {
           if (
@@ -467,44 +687,57 @@ async function callOpenAiImageGen(
       }
     }
 
-    const genUrl = `${baseUrl}/images/generations`;
     const genHeaders = { 'Content-Type': 'application/json', ...authHeaders };
-    let res = await fetchWithTimeout(genUrl, {
-      method: 'POST',
-      headers: genHeaders,
-      body: JSON.stringify({
-        model: cfg.model,
-        prompt: params.prompt,
-        n: 1,
-        response_format: 'b64_json',
-      }),
-    });
-    if (res.status === 400) {
-      res = await fetchWithTimeout(genUrl, {
+    const postGen = (withFormat: boolean) =>
+      fetchWithTimeout(`${baseUrl}/images/generations`, {
         method: 'POST',
         headers: genHeaders,
         body: JSON.stringify({
           model: cfg.model,
           prompt: params.prompt,
           n: 1,
+          ...(withFormat ? { response_format: 'b64_json' } : {}),
         }),
       });
-    }
+    let res = await postGen(true);
     if (res.ok) {
-      return parseOpenAiImageResponse(res);
+      return {
+        dataUrl: await parseOpenAiImageResponse(res),
+        versionedBase: baseUrl,
+        route: { kind: 'images-generations' },
+      };
+    }
+    if (res.status === 400) {
+      res = await postGen(false);
+      if (res.ok) {
+        return {
+          dataUrl: await parseOpenAiImageResponse(res),
+          versionedBase: baseUrl,
+          route: { kind: 'images-generations-no-format' },
+        };
+      }
     }
     if (!isRouteMissingStatus(res.status)) {
-      return parseOpenAiImageResponse(res);
+      return {
+        dataUrl: await parseOpenAiImageResponse(res),
+        versionedBase: baseUrl,
+        route: { kind: 'images-generations' },
+      };
     }
     attempts.push({
-      endpoint: genUrl,
+      endpoint: `${baseUrl}/images/generations`,
       status: res.status,
       body: await res.text().catch(() => ''),
     });
 
     if (!params.referenceDataUrl) {
       try {
-        return await callOpenAiChatImageGen(params, candidateCfg, authHeaders);
+        const chat = await callOpenAiChatImageGen(params, candidateCfg, authHeaders);
+        return {
+          dataUrl: chat.dataUrl,
+          versionedBase: baseUrl,
+          route: { kind: 'chat', modalities: chat.modalities },
+        };
       } catch (err) {
         if (err instanceof HttpStatusError) {
           attempts.push({
@@ -528,4 +761,35 @@ async function callOpenAiImageGen(
   }
 
   throw formatAllEndpointsFailedError('生图接口错误', attempts);
+}
+
+async function callOpenAiImageGen(
+  params: ImageGenParams,
+  cfg: { baseUrl: string; apiKey: string; model: string },
+): Promise<string> {
+  const authHeaders: Record<string, string> = {};
+  if (cfg.apiKey) authHeaders.Authorization = `Bearer ${cfg.apiKey}`;
+  const hasRef = Boolean(params.referenceDataUrl);
+
+  // Capability-cache fast path: a previously verified route answers with a single request.
+  const cached = await getImageGenCapability(cfg.baseUrl, cfg.model, hasRef);
+  if (cached) {
+    try {
+      return await runCachedImageGenRoute(cached.versionedBase, cached.route, params, cfg, authHeaders);
+    } catch (err) {
+      if (err instanceof HttpStatusError && INVALIDATING_STATUS.has(err.status)) {
+        // Cached route went stale — invalidate and seamlessly re-run the full probe chain.
+        invalidateImageGenCapability(cfg.baseUrl, cfg.model, hasRef);
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  const success = await runFullImageGenProbe(params, cfg, authHeaders);
+  setImageGenCapability(cfg.baseUrl, cfg.model, hasRef, {
+    versionedBase: success.versionedBase,
+    route: success.route,
+  });
+  return success.dataUrl;
 }
